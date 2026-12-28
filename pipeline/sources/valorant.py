@@ -1,10 +1,22 @@
 # pipeline/sources/valorant.py
 import time, json, datetime, pathlib, requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 
 RAW = pathlib.Path("data/raw/valorant")
 BASE = "https://playvalorant.com/en-us/news/game-updates/valorant-patch-notes-{}"
+
+def own_text(li: Tag) -> str:
+    """Text of this bullet only, skipping any list nested inside it."""
+    parts = []
+    for child in li.children:
+        if isinstance(child, Tag):
+            if child.name in ("ul", "ol"):
+                continue
+            parts.append(child.get_text(" ", strip=True))
+        else:
+            parts.append(str(child).strip())
+    return " ".join(p for p in parts if p)
 
 def fetch(version: str) -> None:          # version like "11-08"
     url = BASE.format(version)
