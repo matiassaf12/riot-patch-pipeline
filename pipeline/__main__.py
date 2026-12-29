@@ -10,6 +10,8 @@
 """
 import argparse
 import json
+import pathlib
+import sys
 
 from pipeline.core import load as db
 from pipeline.sources import valorant
@@ -34,6 +36,7 @@ def cmd_load(versions: list[str]) -> None:
     con = db.connect()
     ref = valorant.load_reference()
     db.load_entities(con, "valorant", *valorant.reference_entities(ref))
+    db.load_stat_effects(con, "valorant", STAT_EFFECTS)
     seen = manifest()
     for v in versions:
         if v in valorant.EXCLUDED_PATCHES:
@@ -61,21 +64,37 @@ def cmd_coverage(con=None) -> None:
         print(f"{patch:>7} {structured:>10} {changes:>8} {shown:>9}")
 
 
-# view name -> what a row in it means
+STAT_EFFECTS = pathlib.Path("data/reference/stat_effects.csv")
+
+# view name -> (what a row in it means, does a row fail the build?)
 CHECKS = {
-    "dq_direction_mismatch": "Riot's wording and the numbers disagree",
-    "dq_unknown_abilities": "ability not in today's official list (removed in a rework, or a label)",
+    "dq_direction_mismatch": ("Riot's wording and the numbers disagree", True),
+    "dq_continuity": ("a change starts from a value the previous patch didn't leave", True),
+    "dq_unknown_abilities": ("ability not in today's official list (removed in a rework, or a label)", False),
+    "dq_unclassified_effects": ("no buff/nerf rule yet: add one to data/reference/stat_effects.csv", False),
 }
 
-def cmd_check(con=None) -> None:
+def cmd_check(con=None, strict: bool = False) -> int:
+    """Print every data-quality report. With strict, return 1 if a failing check has rows,
+    so CI stops; the informational ones never fail."""
     con = con or db.connect()
-    for view, meaning in CHECKS.items():
+    failed = []
+    for view, (meaning, fails) in CHECKS.items():
         cur = con.execute(f"SELECT * FROM {view}")
         cols = [d[0] for d in cur.description]
         rows = cur.fetchall()
-        print(f"\n{view}: {len(rows)} row(s) -- {meaning}")
-        for r in rows:
+        tag = "FAIL" if fails and rows else ("ok" if fails else "info")
+        print(f"\n[{tag}] {view}: {len(rows)} row(s) -- {meaning}")
+        for r in rows[:25]:
             print("   " + " | ".join(f"{c}={v}" for c, v in zip(cols, r) if v is not None and c != "game"))
+        if len(rows) > 25:
+            print(f"   ... and {len(rows) - 25} more")
+        if fails and rows:
+            failed.append(view)
+    pairs = dict(con.execute("SELECT pair, count(*) FROM stat_history GROUP BY pair").fetchall())
+    print(f"\ncontinuity: {pairs.get('consecutive', 0)} pairs in consecutive patches checked, "
+          f"{pairs.get('gap', 0)} across gaps not checkable, {pairs.get('first seen', 0)} first sightings")
+    return 1 if strict and failed else 0
 
 
 def main() -> None:
@@ -88,7 +107,8 @@ def main() -> None:
     p_load = sub.add_parser("load", help="parse downloaded patches into the database")
     p_load.add_argument("versions", nargs="*", help="default: every downloaded patch")
     sub.add_parser("coverage", help="show how much of each patch was parsed")
-    sub.add_parser("check", help="run the data-quality checks")
+    p_check = sub.add_parser("check", help="run the data-quality checks")
+    p_check.add_argument("--strict", action="store_true", help="exit with an error if a failing check has rows (for CI)")
     args = parser.parse_args()
 
     if args.command == "fetch":
@@ -106,7 +126,7 @@ def main() -> None:
     elif args.command == "coverage":
         cmd_coverage()
     elif args.command == "check":
-        cmd_check()
+        sys.exit(cmd_check(strict=args.strict))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ The load is idempotent: loading a patch replaces everything stored for that patc
 inside one transaction, so running it twice gives the same database as running it once,
 and a crash halfway leaves the previous version intact.
 """
+import csv
 import pathlib
 from itertools import groupby
 
@@ -96,3 +97,21 @@ def load_entities(con, game: str, entities: list[tuple], abilities: list[tuple])
     except Exception:
         con.execute("ROLLBACK")
         raise
+
+
+def load_stat_effects(con, game: str, path: pathlib.Path | str) -> int:
+    """Replace the buff/nerf rules for one game with the rows of a CSV
+    (priority, pattern, higher_is, note). Returns how many rules were loaded."""
+    with open(path, encoding="utf-8", newline="") as f:
+        rules = [(game, int(r["priority"]), r["pattern"], r["higher_is"], r.get("note"))
+                 for r in csv.DictReader(f)]
+    con.execute("BEGIN TRANSACTION")
+    try:
+        con.execute("DELETE FROM stat_effects WHERE game = ?", [game])
+        if rules:
+            con.executemany("INSERT INTO stat_effects VALUES (?, ?, ?, ?, ?)", rules)
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    return len(rules)

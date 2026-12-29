@@ -1,0 +1,36 @@
+# Runs on every push and pull request: install the locked dependencies, run the tests,
+# rebuild the database from the saved raw pages, and fail if a data-quality check fails.
+# The finished database is attached to the run as a downloadable artifact.
+name: pipeline
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:        # a "Run workflow" button on the Actions tab
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install Python and the locked dependencies
+        run: uv sync --locked          # fails if uv.lock is out of date with pyproject.toml
+
+      - name: Tests
+        run: uv run pytest
+
+      - name: Build the database from the saved raw pages
+        run: uv run python -m pipeline load
+
+      - name: Data-quality checks
+        run: uv run python -m pipeline check --strict
+
+      - name: Upload the database
+        uses: actions/upload-artifact@v4
+        with:
+          name: patches-duckdb
+          path: data/patches.duckdb

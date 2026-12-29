@@ -33,6 +33,18 @@ CREATE TABLE IF NOT EXISTS abilities (
     PRIMARY KEY (game, agent, ability)
 );
 
+-- Buff/nerf rules, loaded from data/reference/stat_effects.csv on every load.
+-- For each stat, whether a higher number makes the agent or weapon stronger.
+-- The first matching rule (lowest priority number) decides. Edit the CSV, not this file.
+CREATE TABLE IF NOT EXISTS stat_effects (
+    game         TEXT    NOT NULL,
+    priority     INTEGER NOT NULL,
+    pattern      TEXT    NOT NULL,                -- regular expression, matched on changes.attribute
+    higher_is    TEXT    NOT NULL CHECK (higher_is IN ('better', 'worse')),
+    note         TEXT,
+    PRIMARY KEY (game, priority)
+);
+
 -- Grain: one row = one parsed statement about one thing, from one bullet of one patch.
 -- A shared change ("Nearsight radius 5 >>> 7m" for Fade, Omen, Reyna and Skye) is
 -- four rows, so "all changes to Fade" is a simple filter. shared_group says they
@@ -111,7 +123,11 @@ SELECT
         ELSE 'same'
     END AS moved,
     CASE c.direction WHEN 'increased' THEN 'up' WHEN 'decreased' THEN 'down' WHEN 'reduced' THEN 'down' END
-        AS worded
+        AS worded,
+    -- Is a higher number good for this stat? The first matching rule in stat_effects decides.
+    (SELECT e.higher_is FROM stat_effects e
+     WHERE e.game = c.game AND regexp_matches(c.attribute, e.pattern, 'i')
+     ORDER BY e.priority LIMIT 1) AS higher_is
 FROM changes c
 JOIN patches p USING (game, patch)
 WHERE c.change_type IN ('numeric', 'relative', 'new_value')
@@ -125,6 +141,20 @@ WHERE c.change_type IN ('numeric', 'relative', 'new_value')
           AND o.entity = c.entity AND o.sub_entity IS NOT DISTINCT FROM c.sub_entity
           AND o.attribute = c.attribute AND o.shared_group IS NULL
           AND o.change_type IN ('numeric', 'relative', 'new_value')));
+
+-- Buff or nerf: the judgment, from which way the stat moved (numbers first, else Riot's
+-- wording) and whether higher is better for it. NULL when either is unknown.
+CREATE OR REPLACE VIEW stat_effects_applied AS
+SELECT
+    s.*,
+    coalesce(s.moved, s.worded) AS went,
+    CASE
+        WHEN s.moved = 'same' THEN 'neutral'
+        WHEN s.higher_is IS NULL OR coalesce(s.moved, s.worded) IS NULL THEN NULL
+        WHEN (coalesce(s.moved, s.worded) = 'up') = (s.higher_is = 'better') THEN 'buff'
+        ELSE 'nerf'
+    END AS effect
+FROM stat_changes s;
 
 -- How much of each patch the parser understood. Commentary, known issues and the TL;DR
 -- summary at the top of recent patches aren't changes (the summary repeats the details).
@@ -158,4 +188,51 @@ FROM changes c
 LEFT JOIN abilities a ON a.game = c.game AND a.agent = c.entity AND a.ability = c.sub_entity
 WHERE c.entity_type = 'agent' AND c.sub_entity IS NOT NULL AND a.ability IS NULL
   AND c.change_type NOT IN ('commentary', 'known_issue', 'summary')
+GROUP BY ALL;
+
+-- Each stat's history in patch order, with the previous change to the same stat beside it.
+-- "Consecutive" means the next patch number in the same season (11.07 -> 11.08, or a hotfix
+-- 11.07 -> 11.07b). Across a gap (11.00 -> 11.06) a patch in between may have changed the
+-- stat, so those pairs can't be checked.
+CREATE OR REPLACE VIEW stat_history AS
+WITH ordered AS (
+    SELECT
+        s.*,
+        CAST(split_part(s.patch_order, '.', 1) AS INTEGER)                            AS season,
+        CAST(regexp_extract(split_part(s.patch_order, '.', 2), '^[0-9]+') AS INTEGER) AS minor,
+        lag(s.patch_order) OVER w AS prev_patch_order,
+        lag(s.new_value)   OVER w AS prev_new_value,
+        lag(s.unit)        OVER w AS prev_unit
+    FROM stat_changes s
+    WINDOW w AS (PARTITION BY s.game, s.platform, s.entity, s.sub_entity, s.attribute
+                 ORDER BY s.patch_order, s.line_no)
+)
+SELECT
+    o.*,
+    CASE
+        WHEN o.prev_patch_order IS NULL THEN 'first seen'
+        WHEN o.prev_patch_order = o.patch_order THEN 'same patch'
+        WHEN o.season = CAST(split_part(o.prev_patch_order, '.', 1) AS INTEGER)
+         AND o.minor - CAST(regexp_extract(split_part(o.prev_patch_order, '.', 2), '^[0-9]+') AS INTEGER) IN (0, 1)
+            THEN 'consecutive'
+        ELSE 'gap'
+    END AS pair
+FROM ordered o;
+
+-- The value a change starts from should be the value the previous patch left it at.
+-- Only checked for consecutive patches with both numbers known and the same unit.
+CREATE OR REPLACE VIEW dq_continuity AS
+SELECT game, patch, prev_patch_order, entity, sub_entity, attribute,
+       prev_new_value AS previous_patch_left_it_at, old_value AS this_patch_says_it_was, unit, raw_text
+FROM stat_history
+WHERE pair = 'consecutive'
+  AND old_value IS NOT NULL AND prev_new_value IS NOT NULL
+  AND old_value <> prev_new_value
+  AND (unit IS NOT DISTINCT FROM prev_unit OR unit IS NULL OR prev_unit IS NULL);
+
+-- Stat changes no buff/nerf rule covers yet: add a line to data/reference/stat_effects.csv.
+CREATE OR REPLACE VIEW dq_unclassified_effects AS
+SELECT game, attribute, count(*) AS n_rows, any_value(raw_text) AS example_text
+FROM stat_effects_applied
+WHERE effect IS NULL AND went IS NOT NULL
 GROUP BY ALL;

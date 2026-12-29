@@ -35,7 +35,7 @@ def fetch(version: str) -> None:          # version like "11-08"
     resp = requests.get(url, timeout=30, headers=HEADERS)
     resp.raise_for_status()                # stop on 404s or errors
     RAW.mkdir(parents=True, exist_ok=True)
-    (RAW / f"{version}.html").write_text(resp.text, encoding="utf-8")
+    (RAW / f"{version}.html").write_text(resp.text, encoding="utf-8", newline="")   # newline="": exact text, no CRLF on Windows
     _log_fetch(RAW, version, url)
     time.sleep(2)                          # be polite to the server
 
@@ -101,7 +101,7 @@ def fetch_reference() -> None:
     for name, url in REF_URLS.items():
         resp = requests.get(url, timeout=30, headers=HEADERS)
         resp.raise_for_status()
-        (REF_RAW / f"{name}.json").write_text(resp.text, encoding="utf-8")
+        (REF_RAW / f"{name}.json").write_text(resp.text, encoding="utf-8", newline="")   # newline="": exact text, no CRLF on Windows
         _log_fetch(REF_RAW, name, url)
         time.sleep(1)
 
@@ -369,10 +369,11 @@ def parse_applies_to(text: str):
     return parse_target_items(m["list"]) or None
 
 def row(line: dict, change_type: str, attribute=None, old=None, new=None, amount=None,
-        unit=None, direction=None, old_text=None, new_text=None) -> dict:
+        unit=None, direction=None, old_text=None, new_text=None, platform=None) -> dict:
     """One output row in the common shape. Every rule builds rows through this.
     old/new are values before and after; amount is a change "by" some value."""
-    platform, topic = heading_info(line["section"], line["category"])
+    heading_platform, topic = heading_info(line["section"], line["category"])
+    platform = platform or heading_platform
     return {
         "game": "valorant",
         "patch": line["patch"],
@@ -413,8 +414,17 @@ def arrow_rule(m, line):
     attr = re.sub(rf"^\s*(?:{DIR})\s+", "", attr, flags=re.I)
     if m["rest"]:                          # "Aftershock now deals" + "damage to non-players"
         attr = f"{attr} {m['rest'].strip()}"
+    platform = None
+    if attr.strip(" :").lower() in ("pc", "console") and line["path"]:
+        # Cypher > Trapwire > "Windup decreased" > "PC: 1.5s → 0.9s": the stat is in the parent
+        # bullet and this line is one platform's value
+        platform = attr.strip(" :").lower()
+        parent = line["path"][-1]
+        direction = direction or find_direction(parent)
+        attr = re.sub(rf"\s+(?:{DIR})$", "", parent, flags=re.I)
     return [row(line, "numeric", attr, old=float(m["old"]), new=float(m["new"]),
-                unit=m["new_unit"] or m["old_unit"] or m["unit_word"], direction=direction)]
+                unit=m["new_unit"] or m["old_unit"] or m["unit_word"], direction=direction,
+                platform=platform)]
 
 def from_to_rule(m, line):
     # "Missile speed increased from 7000 to 10000": a change written without an arrow
@@ -605,6 +615,8 @@ def canonical_attribute(attr: str | None) -> str | None:
         return None
     a = re.sub(r"\s+", " ", attr.replace("’", "'")).strip(" :,-").lower()
     a = re.sub(r"^(?:now\s+)?(?:deals|has|does)\s+", "", a)       # "now deals damage to ..." -> "damage to ..."
+    a = re.sub(rf"\s+(?:{DIR})(?:\s+by)?\s+{NUM}\s*%?$", "", a)       # "projectile speed increased 20%" -> "projectile speed"
+    a = re.sub(r"\s+(?:is|are|was)$", "", a)                         # "cooldown is" -> "cooldown"
     return ATTRIBUTE_ALIASES.get(a, a) or None
 
 def split_ability(agent: str, attr: str | None, ref: dict):

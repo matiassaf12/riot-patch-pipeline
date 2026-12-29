@@ -444,3 +444,15 @@ def test_bullets_before_the_first_article_heading_are_summary(tmp_path, monkeypa
 
 def test_statement_in_the_path_is_not_a_name():
     assert clean_path(["Phoenix", "Curveball", "Changed to the signature ability slot"]) == ["Phoenix", "Curveball"]
+
+
+def test_platform_value_under_a_stat_bullet():
+    rows = [only(parse_line(line(t, ["Cypher", "Trapwire", "Windup decreased"])))
+            for t in ("PC: 1.5s → 0.9s", "Console: 2.5 → 1.9s")]
+    assert [(r["platform"], r["attribute"], r["old"], r["new"], r["direction"]) for r in rows] == [
+        ("pc", "Windup", 1.5, 0.9, "decreased"), ("console", "Windup", 2.5, 1.9, "decreased")]
+
+
+def test_attribute_loses_trailing_amount_and_verb():
+    assert canonical_attribute("Projectile speed increased 20%") == "projectile speed"
+    assert canonical_attribute("Cooldown when destroyed is") == "cooldown when destroyed"

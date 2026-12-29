@@ -107,3 +107,51 @@ def test_shared_copy_hidden_when_agent_states_it_too(con):
     assert con.execute("SELECT entity, old_value FROM stat_changes ORDER BY line_no").fetchall() == \
            [("Breach", 3.5), ("Gekko", None)]
     assert count(con, "changes") == 3                                     # nothing deleted
+
+
+RULES_CSV = "priority,pattern,higher_is,note\n40,cooldown,worse,\n60,damage|health,better,\n"
+
+
+def test_effects_from_rules(con, tmp_path):
+    (tmp_path / "rules.csv").write_text(RULES_CSV, encoding="utf-8")
+    db.load_stat_effects(con, "valorant", tmp_path / "rules.csv")
+    db.load_patch(con, "valorant", "11-08", "11.08", [
+        change(0),                                                       # cooldown 40 -> 60: nerf
+        change(1, attribute="health", old=80.0, new=60.0),               # health down: nerf
+        change(2, attribute="damage", old=None, new=None, direction="increased", change_type="relative"),
+        change(3, attribute="switch time", old=1.0, new=2.0),            # no rule: unknown
+    ], [])
+    got = con.execute("SELECT attribute, effect FROM stat_effects_applied ORDER BY line_no").fetchall()
+    assert got == [("Cooldown", "nerf"), ("health", "nerf"), ("damage", "buff"), ("switch time", None)]
+    assert con.execute("SELECT attribute FROM dq_unclassified_effects").fetchall() == [("switch time",)]
+
+
+def test_continuity_catches_a_mismatch_in_consecutive_patches(con):
+    db.load_patch(con, "valorant", "11-07", "11.07", [change(0, patch="11-07", old=30.0, new=40.0)], [])
+    db.load_patch(con, "valorant", "11-08", "11.08", [change(0, old=45.0, new=60.0)], [])   # starts at 45, not 40
+    assert con.execute("SELECT previous_patch_left_it_at, this_patch_says_it_was FROM dq_continuity").fetchall() \
+           == [(40.0, 45.0)]
+
+
+def test_continuity_passes_when_values_chain(con):
+    db.load_patch(con, "valorant", "11-07", "11.07", [change(0, patch="11-07", old=30.0, new=40.0)], [])
+    db.load_patch(con, "valorant", "11-08", "11.08", [change(0, old=40.0, new=60.0)], [])
+    assert count(con, "dq_continuity") == 0
+    assert con.execute("SELECT pair FROM stat_history WHERE patch = '11-08'").fetchall() == [("consecutive",)]
+
+
+def test_continuity_skips_gaps(con):
+    db.load_patch(con, "valorant", "11-00", "11.00", [change(0, patch="11-00", old=30.0, new=40.0)], [])
+    db.load_patch(con, "valorant", "11-08", "11.08", [change(0, old=45.0, new=60.0)], [])   # 11.01-11.07 missing
+    assert count(con, "dq_continuity") == 0
+    assert con.execute("SELECT pair FROM stat_history WHERE patch = '11-08'").fetchall() == [("gap",)]
+
+
+def test_check_strict_fails_only_on_failing_checks(con, capsys):
+    from pipeline.__main__ import cmd_check
+    db.load_patch(con, "valorant", "11-08", "11.08", [change(0)], [])
+    assert cmd_check(con, strict=True) == 0                       # clean data passes
+    db.load_patch(con, "valorant", "11-08", "11.08",
+                  [change(0, direction="reduced", old=12.0, new=16.0)], [])
+    assert cmd_check(con, strict=True) == 1                       # a direction mismatch fails CI
+    assert cmd_check(con, strict=False) == 0                      # without --strict it only reports

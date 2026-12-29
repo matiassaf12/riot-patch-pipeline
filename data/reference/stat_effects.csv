@@ -1,0 +1,11 @@
+priority,pattern,higher_is,note
+10,time to get a kill,better,Clove's ult window: more time is easier
+11,max(imum)? time out of smoke,better,more time to act outside the smoke
+12,visibility in nearsight|nearsight radius,worse,"how far a nearsighted victim can still see: bigger means a weaker debuff"
+13,sprint time|^max(imum)? time,better,more time with the effect
+14,^min(imum)? time,worse,"has to wait longer before acting"
+20,(increase|decrease|increases|buff|bonus)( on .*)?$,better,"names the size of a bonus: 'fire rate increase 15% -> 10%' shrinks it"
+30,inaccuracy|recoil|total spread|^spread,worse,less accurate weapon
+40,cooldown|cost|price|ultimate points|ult points|ult cost|points required,worse,longer to get or more expensive
+50,windup|wind up|arm time|delay|unequip|equip time|draw time|reactivation|recharge|reclaim timer|regen time|cast time|deploy time|reload time,worse,slower to use
+60,health|\bhp\b|heal|damage|radius|range|distance|length|width|height|size|duration|speed|fire rate|bullet|charges|efficiency|tagging|integrity,better,stronger or longer-lasting

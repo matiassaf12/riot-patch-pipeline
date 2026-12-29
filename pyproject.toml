@@ -1,7 +1,7 @@
 [project]
 name = "riot-patch-pipeline"
 version = "0.1.0"
-description = "Add your description here"
+description = "Turns VALORANT patch notes into a tested, queryable DuckDB dataset of balance changes"
 readme = "README.md"
 authors = [
     { name = "Matias", email = "mats.alvarezf@gmail.com" }
@@ -13,13 +13,6 @@ dependencies = [
     "requests>=2.34.2",
 ]
 
-[project.scripts]
-riot-patch-pipeline = "riot_patch_pipeline:main"
-
-[build-system]
-requires = ["uv_build>=0.14.0,<0.15.0"]
-build-backend = "uv_build"
-
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
@@ -29,3 +22,8 @@ dev = [
 # Let tests import the pipeline package from the project root, however pytest is started.
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.uv]
+# This is an application run from the project folder (python -m pipeline), not a library
+# to publish, so uv doesn't need to build or install it as a package.
+package = false
