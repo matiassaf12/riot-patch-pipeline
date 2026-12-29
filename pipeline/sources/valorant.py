@@ -1,11 +1,136 @@
 # pipeline/sources/valorant.py
-import time, json, datetime, pathlib, requests
+"""VALORANT source: fetch raw pages, extract bullet lines, parse them into rows.
+
+    fetch(version)      download one patch page        -> data/raw/valorant/<version>.html
+    fetch_reference()   download official name lists   -> data/raw/valorant_api/*.json
+    extract(version)    HTML -> bullet lines with headings and path
+    parse(version)      lines -> change rows (one per stat change, per agent/ability)
+    events(version)     lifecycle events: introduced, reworked, map pool in/out, disabled...
+"""
+import csv, datetime, functools, json, pathlib, re, time
+
+import requests
 from bs4 import BeautifulSoup, Tag
-import re
 
 
 RAW = pathlib.Path("data/raw/valorant")
 BASE = "https://playvalorant.com/en-us/news/game-updates/valorant-patch-notes-{}"
+HEADERS = {"User-Agent": "riot-patch-pipeline (student project)"}
+
+# Patches that aren't real data. Kept in code so the exclusion is visible and documented.
+EXCLUDED_PATCHES = {"2004": "April Fools joke patch: the changes are fake"}
+
+
+# =============================================================================
+# Fetch
+# =============================================================================
+
+def _log_fetch(folder: pathlib.Path, name: str, url: str) -> None:
+    with open(folder / "manifest.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"version": name, "url": url,
+                            "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}) + "\n")
+
+def fetch(version: str) -> None:          # version like "11-08"
+    url = BASE.format(version)
+    resp = requests.get(url, timeout=30, headers=HEADERS)
+    resp.raise_for_status()                # stop on 404s or errors
+    RAW.mkdir(parents=True, exist_ok=True)
+    (RAW / f"{version}.html").write_text(resp.text, encoding="utf-8")
+    _log_fetch(RAW, version, url)
+    time.sleep(2)                          # be polite to the server
+
+
+# Official name lists, used to recognise agents, weapons and maps in headings.
+REF_RAW = pathlib.Path("data/raw/valorant_api")
+REF_URLS = {
+    "agents": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+    "weapons": "https://valorant-api.com/v1/weapons",
+    "maps": "https://valorant-api.com/v1/maps",
+}
+
+def fetch_reference() -> None:
+    """Save the raw API responses untouched, like the patch pages."""
+    REF_RAW.mkdir(parents=True, exist_ok=True)
+    for name, url in REF_URLS.items():
+        resp = requests.get(url, timeout=30, headers=HEADERS)
+        resp.raise_for_status()
+        (REF_RAW / f"{name}.json").write_text(resp.text, encoding="utf-8")
+        _log_fetch(REF_RAW, name, url)
+        time.sleep(1)
+
+
+# =============================================================================
+# Reference names
+# =============================================================================
+
+def norm(name: str) -> str:
+    """Compare names loosely: case, curly apostrophes and extra spaces don't matter."""
+    return re.sub(r"\s+", " ", name.replace("’", "'")).strip().lower()
+
+def display_name(name: str) -> str:
+    """The API's spelling is the latest, but its capitalisation is inconsistent
+    ("ALARMBOT", "ZERO/point", "Pick-me-up"). Apply one rule so names read the way
+    the patch notes write them: KAY/O-style slash names in capitals ("ZERO/POINT"),
+    shouting or lower-case words in title case ("Alarmbot", "Pick-Me-Up"). Names that are
+    already normal ("Viper's Pit", "Tour De Force") are left alone."""
+    def fix(word: str) -> str:
+        if "/" in word:
+            return word.upper()
+        parts = word.split("-")
+        if word.isupper() and len(word) > 1 or any(p[:1].islower() for p in parts[1:]):
+            return "-".join(p[:1].upper() + p[1:].lower() for p in parts)
+        return word
+    return " ".join(fix(w) for w in name.split(" "))
+
+def reference_from_api(agents: dict, weapons: dict, maps: dict) -> dict:
+    """Turn the three API responses into lookup tables: norm(name) -> official name."""
+    return {
+        "agent": {norm(a["displayName"]): a["displayName"] for a in agents["data"]},
+        "weapon": {norm(w["displayName"]): w["displayName"] for w in weapons["data"]},
+        "map": {norm(m["displayName"]): m["displayName"] for m in maps["data"]},
+        # norm(ability) -> (agent, ability). An ability name shared by two agents is
+        # ambiguous, so it's left out rather than guessed.
+        "ability": _unique_abilities(agents["data"]),
+        # agent -> all its abilities, for the abilities table
+        "agent_abilities": {a["displayName"]: [display_name(ab["displayName"]) for ab in a.get("abilities", [])
+                                               if ab.get("displayName")] for a in agents["data"]},
+    }
+
+def _unique_abilities(agents: list[dict]) -> dict:
+    seen, out = {}, {}
+    for a in agents:
+        for ab in a.get("abilities", []):
+            name = ab.get("displayName")
+            if name:
+                seen.setdefault(norm(name), set()).add((a["displayName"], display_name(name)))
+    for key, owners in seen.items():
+        if len(owners) == 1:
+            out[key] = next(iter(owners))
+    return out
+
+@functools.lru_cache(maxsize=1)
+def load_reference() -> dict:
+    files = {name: REF_RAW / f"{name}.json" for name in REF_URLS}
+    missing = [str(p) for p in files.values() if not p.exists()]
+    if missing:
+        raise FileNotFoundError(
+            f"Reference data missing: {missing}. "
+            "Run: uv run python -m pipeline.sources.valorant reference")
+    data = {name: json.loads(p.read_text(encoding="utf-8")) for name, p in files.items()}
+    return reference_from_api(data["agents"], data["weapons"], data["maps"])
+
+
+def reference_entities(ref: dict | None = None) -> tuple[list[tuple], list[tuple]]:
+    """(entities, abilities) for the database: [(type, name)], [(agent, ability)]."""
+    ref = ref or load_reference()
+    entities = [(etype, name) for etype in ("agent", "weapon", "map") for name in sorted(ref[etype].values())]
+    abilities = sorted({(agent, ab) for agent, abs_ in ref["agent_abilities"].items() for ab in abs_})
+    return entities, abilities
+
+
+# =============================================================================
+# Extract: HTML -> bullet lines
+# =============================================================================
 
 def own_text(li: Tag) -> str:
     """Text of this bullet only, skipping any list nested inside it."""
@@ -19,18 +144,6 @@ def own_text(li: Tag) -> str:
             parts.append(str(child).strip())
     return " ".join(p for p in parts if p)
 
-def fetch(version: str) -> None:          # version like "11-08"
-    url = BASE.format(version)
-    resp = requests.get(url, timeout=30, headers={"User-Agent": "riot-patch-pipeline (student project)"})
-    resp.raise_for_status()                # stop on 404s or errors
-    RAW.mkdir(parents=True, exist_ok=True)
-    (RAW / f"{version}.html").write_text(resp.text, encoding="utf-8")
-    with open(RAW / "manifest.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps({"version": version, "url": url,
-                            "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}) + "\n")
-    time.sleep(2)                          # be polite to the server
-
-
 # The patch notes live in these blocks. Everything else on the page (menus,
 # the "related articles" carousel at the bottom) is site chrome, not data.
 ARTICLE_BODY = '[data-testid="rich-text-html"]'
@@ -43,11 +156,14 @@ def extract(version: str) -> list[dict]:
         # Fail loudly: a silent fallback would mix site chrome into the data.
         raise ValueError(f"{version}: no article body found; the page layout may have changed")
     out = []
-    for li in (li for body in bodies for li in body.find_all("li")):
+    for line_no, li in enumerate(li for body in bodies for li in body.find_all("li")):
         h2 = li.find_previous("h2")
         h3 = li.find_previous("h3")
+        if h3 is not None and h2 is not None and h3.find_previous("h2") is not h2:
+            h3 = None                      # that h3 belongs to an earlier section, not this one
         out.append({
             "patch": version,
+            "line_no": line_no,            # position on the page: with patch, identifies the line
             "section": h2.get_text(" ", strip=True) if h2 else None,
             "category": h3.get_text(" ", strip=True) if h3 else None,
             "path": [own_text(p) for p in reversed(li.find_parents("li"))],
@@ -57,11 +173,63 @@ def extract(version: str) -> list[dict]:
     return out
 
 
+# =============================================================================
+# Headings -> platform and topic
+# =============================================================================
+
+PLATFORMS = {"ALL PLATFORMS": "all", "PC ONLY": "pc", "PC": "pc",
+             "CONSOLE ONLY": "console", "CONSOLE": "console"}
+
+# Tried in order; the first keyword found in a heading decides its topic.
+TOPICS = [
+    (r"KNOWN ISSUES?", "known_issues"),
+    (r"BUG FIX(?:ES)?", "bug_fixes"),
+    (r"AGENTS?", "agents"),
+    (r"WEAPONS?", "weapons"),
+    (r"PREMIER", "premier"),
+    (r"COMPETITIVE|RANKED", "competitive"),
+    (r"MAP POOL|MAPS?", "maps"),
+    (r"MODES?", "modes"),
+    (r"ESPORTS", "esports"),
+    (r"PLAYER BEHAVIOU?R", "player_behavior"),
+    (r"PERFORMANCE", "performance"),
+    (r"GAMEPLAY", "gameplay"),
+    (r"HUD|UI|CLIENT|QUALITY OF LIFE|SOCIAL", "client_ui"),
+    (r"GENERAL", "general"),
+]
+
+def topic_of(heading):
+    if not heading:
+        return None
+    for pattern, topic in TOPICS:
+        if re.search(rf"\b(?:{pattern})\b", heading, re.I):
+            return topic
+    return None
+
+def heading_info(section, category) -> tuple[str, str | None]:
+    """(platform, topic) for a line. The more specific heading (category) wins for topic."""
+    platform = "all"
+    for h in (section, category):
+        if h and h.strip().upper() in PLATFORMS:
+            platform = PLATFORMS[h.strip().upper()]
+    topic = topic_of(category) or topic_of(section)
+    return platform, topic
+
+def patch_order(version: str):
+    """'11-07b' -> '11.07b', '1-0' -> '01.00'. Sorts correctly as plain text."""
+    m = re.fullmatch(r"(\d+)-(\d+)([a-z]?)", version)
+    return f"{int(m[1]):02d}.{int(m[2]):02d}{m[3]}" if m else None
+
+
+# =============================================================================
+# Parse helpers
+# =============================================================================
+
 NUM = r"\d+(?:\.\d+)?"          # 40, 1.2, 2.25
 UNIT = r"[a-z%]*"               # s, m, x, %, or nothing
-DIR = r"increased|decreased|reduced"
-
-# --- helpers ---------------------------------------------------------------
+DIR = r"increased|decreased|reduced|increasing|decreasing|reducing"
+# Store one spelling per direction, so "increasing sprint time" reads as "increased".
+DIR_WORD = {"increasing": "increased", "decreasing": "decreased", "reducing": "reduced"}
 
 def is_commentary(text: str) -> bool:
     """Long designer prose with no numbers, not an actual change."""
@@ -77,10 +245,20 @@ def clean_path(path: list[str]) -> list[str]:
     return [p.rstrip(" :") for p in path if not is_commentary(p) and not is_lead_in(p)]
 
 def find_direction(text: str):
-    """First direction word anywhere in the text, for lines that start with it
-    ("Increased weapon equip time ... 0.4s >>> 0.7s")."""
-    m = re.search(rf"\b({DIR})\b", text, re.I)
-    return m[1] if m else None
+    """The direction word closest to the numbers, i.e. the last one in the attribute text.
+    "Increased weapon equip time ... 0.4s >>> 0.7s" -> increased.
+    "Battery drain reduced, increasing sprint time ... 12s → 16s" -> increasing, not reduced:
+    the numbers belong to the last clause."""
+    found = re.findall(rf"\b({DIR})\b", text, re.I)
+    return found[-1] if found else None
+
+def split_marker(name: str) -> tuple[str, str | None]:
+    """'Trademark (C)' -> ('Trademark', 'C'); 'Storm Surge (New)' -> ('Storm Surge', 'new')."""
+    m = re.fullmatch(r"(?P<name>.+?)\s*\((?P<mark>[CQEX]|New)\)", name.strip(), re.I)
+    if not m:
+        return name.strip(), None
+    mark = m["mark"]
+    return m["name"], ("new" if mark.lower() == "new" else mark.upper())
 
 # One "Agent's Ability" item: a short name, 's, then a 1-3 word ability name.
 # Kept strict so ordinary sentences like "Fixed a bug where Cypher's tracers..." don't match.
@@ -98,26 +276,41 @@ def row(line: dict, change_type: str, attribute=None, old=None, new=None, amount
         unit=None, direction=None, old_text=None, new_text=None) -> dict:
     """One output row in the common shape. Every rule builds rows through this.
     old/new are values before and after; amount is a change "by" some value."""
+    platform, topic = heading_info(line["section"], line["category"])
     return {
         "game": "valorant",
         "patch": line["patch"],
+        "line_no": line.get("line_no"),
+        "patch_order": patch_order(line["patch"]),
+        "platform": platform,
+        "topic": topic,
         "category": line["category"],
-        "path": clean_path(line["path"]),     # resolved into agent/ability in parse()
+        "path": clean_path(line["path"]),     # resolved into entity/sub_entity in parse()
         "attribute": attribute.strip() if attribute else None,
         "old": old, "new": new, "amount": amount, "unit": unit or None,
         "old_text": old_text, "new_text": new_text,
-        "direction": direction.lower() if direction else None,
+        "direction": DIR_WORD.get(direction.lower(), direction.lower()) if direction else None,
         "change_type": change_type,
         "raw_text": line["line"],
     }
 
-# --- rules: (pattern, builder), tried in order ----------------------------
+
+# =============================================================================
+# Rules: (pattern, builder), tried in order
+# =============================================================================
 
 def arrow_rule(m, line):
     # "Cooldown increased from 40s → 60s", "Nearsight radius increased from 5 >>> 7m"
-    return [row(line, "numeric", m["attr"], old=float(m["old"]), new=float(m["new"]),
-                unit=m["new_unit"] or m["old_unit"],
-                direction=m["dir"] or find_direction(m["attr"]))]
+    # A direction word at the start ("Reduced duration 6s >>> 4s") moves out of the attribute.
+    # With several clauses, the numbers belong to the last one:
+    # "Battery drain reduced, increasing sprint time with full battery from 12s → 16s"
+    attr = m["attr"]
+    direction = m["dir"] or find_direction(attr)
+    if "," in attr:
+        attr = attr.rsplit(",", 1)[1]
+    attr = re.sub(rf"^\s*(?:{DIR})\s+", "", attr, flags=re.I)
+    return [row(line, "numeric", attr, old=float(m["old"]), new=float(m["new"]),
+                unit=m["new_unit"] or m["old_unit"] or m["unit_word"], direction=direction)]
 
 def by_amount_rule(m, line):
     # "Fire rate decreased by 57.5%": the size of the change, not the values
@@ -136,6 +329,21 @@ def value_first_rule(m, line):
     # "30s cooldown on recall": number first, then what it is
     return [row(line, "new_value", m["attr"], new=float(m["new"]), unit=m["unit"])]
 
+def attr_value_rule(m, line):
+    # "Cost 300 credits": short attribute, then the value and a unit word
+    return [row(line, "new_value", m["attr"], new=float(m["new"]), unit=m["unit"])]
+
+def map_pool_rule(m, line):
+    # "PEARL and SPLIT are IN the COMPETITIVE and DEATHMATCH queues." -> one row per map
+    status = m["status"].lower()                       # "in" / "out"
+    rows = []
+    for name in re.split(r"\s*(?:,|\band\b)\s*", m["maps"]):
+        if name:
+            r = row(line, "map_pool", m["queues"].strip().lower(), new_text=status)
+            r["path"] = [name.title()]                 # the map is named in the text, not the path
+            rows.append(r)
+    return rows
+
 # Action words -> change_type. A new phrasing is usually a new entry here, not a new rule.
 # Longer phrases are tried first, so "no longer has" wins over a shorter overlap.
 ACTIONS = {
@@ -152,25 +360,38 @@ def action_rule(m, line):
     # "Fixed a bug where ...", "Added new 3s assist tail", "Trademark now has a range limit"
     return [row(line, ACTIONS[m["action"].lower()], m["attr"])]
 
+UNIT_WORD = rf"credits?|seconds?|meters?|{UNIT}"
+
 RULES = [
     (re.compile(rf"(?P<attr>.+?)(?:\s+(?P<dir>{DIR}))?(?:\s+up)?(?:\s+from)?\s+"
                 rf"(?P<old>{NUM})(?P<old_unit>{UNIT})\s*(?:>>>|→)\s*"
-                rf"(?P<new>{NUM})(?P<new_unit>{UNIT})", re.I), arrow_rule),
+                rf"(?P<new>{NUM})(?P<new_unit>{UNIT})(?:\s+(?P<unit_word>seconds?|meters?|credits?)\b)?",
+                re.I), arrow_rule),
     (re.compile(rf"(?P<attr>.+?)\s+(?P<dir>{DIR})\s+by\s+(?P<amount>{NUM})(?P<unit>{UNIT})(?!\w)", re.I),
      by_amount_rule),
     (re.compile(rf"(?P<attr>.+?)\s+(?P<dir>{DIR})\s+to\s+(?P<new>{NUM})(?P<unit>{UNIT})(?!\w)", re.I),
      to_value_rule),
     (re.compile(rf"^(?P<attr>[^:]+):\s*(?P<new>{NUM})(?P<unit>{UNIT})$", re.I), set_value_rule),
     (re.compile(rf"^(?P<new>{NUM})(?P<unit>{UNIT})\s+(?P<attr>[a-z][\w\s/-]*)$", re.I), value_first_rule),
+    (re.compile(rf"^(?P<attr>[a-z][a-z ]{{0,30}}?)\s+(?P<new>{NUM})\s*(?P<unit>{UNIT_WORD})$", re.I),
+     attr_value_rule),
+    (re.compile(r"^(?P<maps>.+?)\s+(?:is|are)\s+(?P<status>IN|OUT)\s+(?:of\s+)?the\s+(?P<queues>.+?)\s+queues?\b",
+                re.I), map_pool_rule),
     # the action word may follow a short subject ("Trademark now has ..."), at most 4 words
     (re.compile(rf"^(?:\S+\s+){{0,4}}?(?P<action>{ACTION_RE})\b\s+(?:an?\s+|the\s+)?(?P<attr>.+?)\s*$", re.I),
      action_rule),
 ]
 
-# --- one line -> rows -------------------------------------------------------
+
+# =============================================================================
+# One line -> rows
+# =============================================================================
 
 def parse_line(line: dict) -> list[dict]:
     text = line["line"]
+
+    if heading_info(line["section"], line["category"])[1] == "known_issues":
+        return [row(line, "known_issue")]       # 0. bugs still in the game: not changes
 
     for pattern, build in RULES:                 # 1. a real change, at any depth
         m = pattern.search(text)
@@ -194,15 +415,80 @@ def parse_line(line: dict) -> list[dict]:
 
     return [row(line, "qualitative")]            # 5. a change in words, e.g. "now reveals enemies"
 
-# --- whole patch -------------------------------------------------------------
 
-def parse(version: str) -> list[dict]:
+# =============================================================================
+# Entities: which agent / weapon / map a row is about
+# =============================================================================
+
+def name_key(name: str) -> str:
+    """A spelling-proof key: no case, spaces, punctuation or plural s.
+    "Flash Point" / "Flashpoint", "Seeker" / "Seekers", "Viper’s Pit" / "Viper's Pit",
+    "Pick Me Up" / "Pick-Me-Up" and "Thrash <" / "Thrash" all get the same key."""
+    key = re.sub(r"[^a-z0-9]", "", norm(name))
+    return key[:-1] if key.endswith("s") else key
+
+def official_ability(agent: str, name: str | None, ref: dict):
+    """The current official spelling of one of this agent's abilities, or None if the
+    agent has no such ability today (removed in a rework, or not an ability at all)."""
+    if not name:
+        return None
+    matches = [ab for ab in ref["agent_abilities"].get(agent, []) if name_key(ab) == name_key(name)]
+    return matches[0] if len(matches) == 1 else None
+
+def canonical(ent: dict, ref: dict) -> dict:
+    """Use the current official spelling for the ability, keeping what the page said."""
+    raw = ent["sub_entity"]
+    if ent["entity_type"] == "agent" and raw:
+        official = official_ability(ent["entity"], raw, ref)
+        ent = {**ent, "sub_entity": official or raw.strip(" <>:-")}
+    return {**ent, "sub_entity_raw": raw}
+
+def resolve(category, path, ref) -> dict:
+    """Find the first known agent, weapon or map in the headings and path.
+    Newer patches put the agent in a bullet ("Breach" > "Fault Line"); older ones in a
+    heading (category "Chamber", path ["Trademark (C)"]). Checking both handles either."""
+    candidates = ([category] if category else []) + list(path)
+    for i, cand in enumerate(candidates):
+        name, _ = split_marker(cand)
+        for etype in ("agent", "weapon", "map"):
+            official = ref[etype].get(norm(name))
+            if official:
+                sub = sub_note = None
+                if i + 1 < len(candidates):            # ability for agents, area for maps
+                    sub, sub_note = split_marker(candidates[i + 1])
+                return {"entity_type": etype, "entity": official,
+                        "sub_entity": sub, "sub_entity_note": sub_note}
+    # Nothing recognised (a game system like "Assist Tail Tuning", or a bug-fix group):
+    # keep the first path item as the entity so nothing is lost, with no type.
+    entity = split_marker(path[0])[0] if path else None
+    sub, sub_note = split_marker(path[1]) if len(path) > 1 else (None, None)
+    return {"entity_type": None, "entity": entity, "sub_entity": sub, "sub_entity_note": sub_note}
+
+def ability_prefix(text: str, ref: dict):
+    """Oldest patches never name the agent: "Healing Orb cooldown increased 35 >>> 45".
+    If the line starts with a known ability, return (agent, ability); longest name wins."""
+    t = norm(text)
+    best = None
+    for key, (agent, ability) in ref["ability"].items():
+        if (t == key or t.startswith(key + " ")) and (best is None or len(key) > len(best[0])):
+            best = (key, agent, ability)
+    return best[1:] if best else None
+
+
+# =============================================================================
+# Whole patch
+# =============================================================================
+
+def parse(version: str, ref: dict | None = None) -> list[dict]:
+    if version in EXCLUDED_PATCHES:
+        return []
+    ref = ref or load_reference()
     rows = [r for line in extract(version) for r in parse_line(line)]
 
     # Pass 1: find shared groups and who they apply to
     targets = {tuple(r["path"]): r["targets"] for r in rows if r["change_type"] == "applies_to"}
 
-    # Pass 2: turn each path into agent/ability, copying shared changes to every target
+    # Pass 2: resolve each row's entity, copying shared changes to every target
     out = []
     for r in rows:
         if r["change_type"] == "applies_to":
@@ -210,16 +496,87 @@ def parse(version: str) -> list[dict]:
         path = tuple(r.pop("path"))
         if path in targets:                      # shared effect, e.g. Nearsights
             for agent, ability in targets[path]:
-                out.append({**r, "agent": agent, "ability": ability, "shared_group": path[-1]})
-        else:                                    # normal agent change, e.g. Breach > Fault Line
-            out.append({**r, "agent": path[0] if path else None,
-                        "ability": path[1] if len(path) > 1 else None, "shared_group": None})
+                ent = {"entity_type": "agent", "entity": ref["agent"].get(norm(agent), agent),
+                       "sub_entity": ability, "sub_entity_note": None}
+                out.append({**r, **canonical(ent, ref), "shared_group": path[-1]})
+        else:                                    # e.g. Breach > Fault Line, or Chamber heading
+            ent = resolve(r["category"], path, ref)
+            hit = None
+            if ent["entity_type"] is None:       # try the line, then the bullets above it
+                hit = next((h for h in (ability_prefix(t, ref) for t in (r["raw_text"], *path)) if h), None)
+            if hit:                              # e.g. 1.0: "Healing Orb cooldown ..." -> Sage
+                agent, ability = hit
+                ent = {"entity_type": "agent", "entity": agent, "sub_entity": ability, "sub_entity_note": None}
+                if r["attribute"] and norm(r["attribute"]).startswith(norm(ability)):
+                    r["attribute"] = r["attribute"][len(ability):].strip() or r["attribute"]
+            out.append({**r, **canonical(ent, ref), "shared_group": None})
     return out
+
+
+# =============================================================================
+# Events: lifecycle facts about an entity, not stat changes
+# =============================================================================
+
+EVENTS_CSV = pathlib.Path("data/reference/events.csv")   # hand-curated, each with a source URL
+INTRO = re.compile(r"introducing (?:a )?new (?P<etype>map|agent|weapon)\s*:\s*(?P<name>.+)", re.I)
+DISABLED = re.compile(r"\b(?:temporarily (?:disabled|removed)|has been disabled)\b", re.I)
+ENABLED = re.compile(r"\b(?:re-?enabled|is back|has returned|returns to)\b", re.I)
+
+def events(version: str, rows: list[dict] | None = None, ref: dict | None = None) -> list[dict]:
+    if version in EXCLUDED_PATCHES:
+        return []
+    rows = rows if rows is not None else parse(version, ref)
+    found = {}                                   # (entity, event, detail) -> event row, to dedupe
+
+    def add(entity_type, entity, event, raw_text, detail=None):
+        found.setdefault((entity, event, detail), {
+            "game": "valorant", "patch": version, "patch_order": patch_order(version),
+            "entity_type": entity_type, "entity": entity, "event": event,
+            "detail": detail, "source": "patch_notes", "raw_text": raw_text})
+
+    for r in rows:
+        if r["change_type"] in ("bug_fix", "known_issue"):
+            continue                             # "Fixed an issue where X was disabled" is no event
+        etype, entity = r["entity_type"], r["entity"]
+        m = INTRO.search(r["category"] or "")
+        if m:
+            add(m["etype"].lower(), m["name"].strip(), "introduced", r["category"])
+        if r["change_type"] == "map_pool":
+            add("map", entity, "added_to_pool" if r["new_text"] == "in" else "removed_from_pool",
+                r["raw_text"], detail=r["attribute"])
+        if etype in ("agent", "weapon"):
+            # Only an agent-level line counts ("The Harbor Rework is here!"); "Wall Trap trigger
+            # logic has been reworked" is an ability tweak, already captured as a change.
+            if r["sub_entity"] is None and re.search(r"\brework", r["raw_text"], re.I):
+                add(etype, entity, "reworked", r["raw_text"])
+            if DISABLED.search(r["raw_text"]):
+                add(etype, entity, "disabled", r["raw_text"])
+            if ENABLED.search(r["raw_text"]):
+                add(etype, entity, "re_enabled", r["raw_text"])
+        if etype == "agent" and r["sub_entity_note"] == "new":
+            add("ability", f"{entity}: {r['sub_entity']}", "introduced", r["raw_text"])
+
+    return list(found.values()) + curated_events(version)
+
+def curated_events(version: str) -> list[dict]:
+    """Events the patch notes don't state (e.g. an agent disabled by a hotfix tweet)."""
+    if not EVENTS_CSV.exists():
+        return []
+    with open(EVENTS_CSV, encoding="utf-8", newline="") as f:
+        return [{"game": "valorant", "patch": e["patch"], "patch_order": patch_order(e["patch"]),
+                 "entity_type": e["entity_type"], "entity": e["entity"], "event": e["event"],
+                 "detail": e.get("notes") or None, "source": e["source_url"], "raw_text": None}
+                for e in csv.DictReader(f) if e["patch"] == version]
 
 
 if __name__ == "__main__":
     import sys
-    for version in sys.argv[1:]:          # the versions you type after the command
-        print(f"Fetching {version}...")
-        fetch(version)
+    args = sys.argv[1:]
+    if args[:1] == ["reference"]:                # python -m pipeline.sources.valorant reference
+        print("Fetching reference names...")
+        fetch_reference()
+    else:                                        # python -m pipeline.sources.valorant 11-08 11-10
+        for version in args:
+            print(f"Fetching {version}...")
+            fetch(version)
     print("Done.")

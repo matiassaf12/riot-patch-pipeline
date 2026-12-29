@@ -24,3 +24,8 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
 ]
+
+[tool.pytest.ini_options]
+# Let tests import the pipeline package from the project root, however pytest is started.
+pythonpath = ["."]
+testpaths = ["tests"]

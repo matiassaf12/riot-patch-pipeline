@@ -1,9 +1,23 @@
-from pipeline.sources.valorant import parse_line
+from pipeline.sources.valorant import (
+    parse_line, heading_info, patch_order, split_marker, resolve, reference_from_api,
+    ability_prefix, events, name_key, official_ability, canonical, display_name)
+
+# A tiny stand-in for the official name lists, so tests never need the internet.
+REF = reference_from_api(
+    agents={"data": [{"displayName": n, "abilities": []} for n in ["Chamber", "Harbor", "KAY/O"]]
+                    + [{"displayName": "Breach", "abilities": [{"displayName": "Flashpoint"}, {"displayName": "Fault Line"}]},
+                       {"displayName": "Skye", "abilities": [{"displayName": "Seekers"}]},
+                       {"displayName": "Clove", "abilities": [{"displayName": "Pick-Me-Up"}]}]
+                    + [{"displayName": "Sage", "abilities": [{"displayName": "Healing Orb"}, {"displayName": "Slow Orb"}]},
+                       {"displayName": "Viper", "abilities": [{"displayName": "Slow Orb"}]}]},
+    weapons={"data": [{"displayName": n} for n in ["Spectre", "Vandal"]]},
+    maps={"data": [{"displayName": n} for n in ["Pearl", "Split", "Ascent"]]},
+)
 
 
-def line(text, path=(), has_children=False, category="AGENT UPDATES"):
+def line(text, path=(), has_children=False, category="AGENT UPDATES", section=None):
     """Build an input like the ones extract() produces."""
-    return {"patch": "test", "section": None, "category": category,
+    return {"patch": "11-08", "line_no": 0, "section": section, "category": category,
             "path": list(path), "line": text, "has_children": has_children}
 
 
@@ -114,3 +128,169 @@ def test_commentary():
 def test_updated():
     r = only(parse_line(line("Updated Spike visuals in the inventory")))
     assert (r["change_type"], r["attribute"]) == ("updated", "Spike visuals in the inventory")
+
+
+def test_cost_in_credits():
+    r = only(parse_line(line("Cost 300 credits", ["Harbor", "High Tide"])))
+    assert (r["change_type"], r["attribute"], r["new"], r["unit"]) == ("new_value", "Cost", 300, "credits")
+
+
+def test_map_pool_one_row_per_map():
+    rows = parse_line(line("PEARL and SPLIT are IN the COMPETITIVE and DEATHMATCH queues.",
+                           ["MAP POOL UPDATES"], category="MAP UPDATES"))
+    assert [(r["path"], r["new_text"], r["attribute"]) for r in rows] == [
+        (["Pearl"], "in", "competitive and deathmatch"),
+        (["Split"], "in", "competitive and deathmatch")]
+
+
+# --- headings, platform, topic ----------------------------------------------------
+
+def test_known_issue_is_not_a_change():
+    r = only(parse_line(line("Fixed a bug where the Vandal floats", category="KNOWN ISSUES",
+                             section="ALL PLATFORMS")))
+    assert r["change_type"] == "known_issue"
+
+
+def test_platform_and_topic_newer_layout():
+    assert heading_info("PC ONLY", "AGENT UPDATES") == ("pc", "agents")
+
+
+def test_platform_defaults_to_all_and_topic_from_section():
+    # older layout: the section is the topic, the category is an agent name
+    assert heading_info("AGENT UPDATES", "Chamber") == ("all", "agents")
+
+
+def test_bug_fixes_topic_wins_over_agent_word():
+    assert heading_info("BUG FIXES: IN-GAME", None) == ("all", "bug_fixes")
+
+
+def test_patch_order_sorts_as_text():
+    orders = [patch_order(v) for v in ["11-07b", "1-0", "11-07", "5-12"]]
+    assert orders == ["11.07b", "01.00", "11.07", "05.12"]
+    assert sorted(orders) == ["01.00", "05.12", "11.07", "11.07b"]
+
+
+# --- entities ------------------------------------------------------------------
+
+def test_split_marker():
+    assert split_marker("Trademark (C)") == ("Trademark", "C")
+    assert split_marker("Storm Surge (New)") == ("Storm Surge", "new")
+    assert split_marker("Fault Line") == ("Fault Line", None)
+
+
+def test_resolve_agent_in_bullet():          # 11-08 style
+    assert resolve("AGENT UPDATES", ["Breach", "Fault Line"], REF) == {
+        "entity_type": "agent", "entity": "Breach", "sub_entity": "Fault Line", "sub_entity_note": None}
+
+
+def test_resolve_agent_in_heading():         # 5-12 style
+    assert resolve("Chamber", ["Trademark (C)"], REF) == {
+        "entity_type": "agent", "entity": "Chamber", "sub_entity": "Trademark", "sub_entity_note": "C"}
+
+
+def test_resolve_weapon_and_case_insensitive_map():
+    assert resolve("Spectre", [], REF)["entity_type"] == "weapon"
+    assert resolve("MAP UPDATES", ["PEARL", "B-Site"], REF)["entity"] == "Pearl"
+
+
+def test_resolve_unknown_keeps_the_name():
+    r = resolve("Assist Tail Tuning", ["Suppression"], REF)
+    assert (r["entity_type"], r["entity"]) == (None, "Suppression")
+
+
+def test_arrow_with_unit_word_and_leading_direction():
+    r = only(parse_line(line("Reduced duration 6 >>> 4 seconds")))
+    assert (r["attribute"], r["old"], r["new"], r["unit"], r["direction"]) == \
+           ("duration", 6, 4, "seconds", "reduced")
+
+
+def test_ability_prefix_finds_agent():          # 1.0 never names the agent
+    assert ability_prefix("Healing Orb cooldown increased 35 >>> 45 seconds", REF) == ("Sage", "Healing Orb")
+
+
+def test_ability_shared_by_two_agents_is_not_guessed():
+    assert ability_prefix("Slow Orb duration reduced", REF) is None
+
+
+# --- events ----------------------------------------------------------------------
+
+def ev_row(raw, entity_type="agent", entity="Harbor", sub=None, change_type="commentary", **kw):
+    base = {"entity_type": entity_type, "entity": entity, "sub_entity": sub, "sub_entity_note": None,
+            "change_type": change_type, "category": None, "raw_text": raw, "new_text": None, "attribute": None}
+    return {**base, **kw}
+
+
+def test_agent_level_rework_is_an_event():
+    evs = events("11-10", [ev_row("The Harbor Rework is finally here!")])
+    assert [(e["entity"], e["event"]) for e in evs] == [("Harbor", "reworked")]
+
+
+def test_ability_level_rework_is_not_an_agent_event():
+    evs = events("11-08", [ev_row("Wall Trap trigger logic has been reworked", entity="Vyse", sub="Wall Trap")])
+    assert evs == []
+
+
+def test_new_ability_marker_is_an_event():
+    evs = events("11-10", [ev_row("EQUIP Storm Surge...", sub="Storm Surge", change_type="qualitative",
+                                  sub_entity_note="new")])
+    assert [(e["entity"], e["event"]) for e in evs] == [("Harbor: Storm Surge", "introduced")]
+
+
+def test_map_pool_events():
+    evs = events("11-08", [ev_row("LOTUS and ASCENT are OUT ...", entity_type="map", entity="Lotus",
+                                  change_type="map_pool", new_text="out", attribute="competitive")])
+    assert [(e["entity"], e["event"], e["detail"]) for e in evs] == [("Lotus", "removed_from_pool", "competitive")]
+
+
+def test_bug_fix_mentioning_disabled_is_not_an_event():
+    evs = events("1-0", [ev_row("Fixed an issue where blood was disabled", change_type="bug_fix")])
+    assert evs == []
+
+
+def test_excluded_april_fools_patch():
+    assert events("2004", []) == []
+
+
+# --- direction from the right clause ------------------------------------------
+
+def test_numbers_belong_to_the_last_clause():
+    r = only(parse_line(line("Battery drain reduced, increasing sprint time with full battery from 12s → 16s")))
+    assert (r["attribute"], r["direction"], r["old"], r["new"]) == \
+           ("sprint time with full battery", "increased", 12, 16)
+
+
+# --- official spellings ------------------------------------------------------------
+
+def test_name_key_ignores_spelling_differences():
+    assert name_key("Flash Point") == name_key("Flashpoint")
+    assert name_key("Seeker") == name_key("Seekers")
+    assert name_key("Viper’s Pit") == name_key("Viper's Pit")
+    assert name_key("Pick Me Up") == name_key("Pick-Me-Up")
+    assert name_key("Thrash <") == name_key("Thrash")
+
+
+def test_official_ability_spelling():
+    assert official_ability("Breach", "Flash Point", REF) == "Flashpoint"
+    assert official_ability("Skye", "Seeker", REF) == "Seekers"
+    assert official_ability("Clove", "Pick Me Up", REF) == "Pick-Me-Up"        # via display_name
+
+
+def test_removed_ability_keeps_its_name_and_the_raw_text():
+    ent = canonical({"entity_type": "agent", "entity": "Harbor", "sub_entity": "Cascade",
+                     "sub_entity_note": None}, REF)
+    assert (ent["sub_entity"], ent["sub_entity_raw"]) == ("Cascade", "Cascade")
+
+
+def test_canonical_keeps_what_the_page_said():
+    ent = canonical({"entity_type": "agent", "entity": "Breach", "sub_entity": "Flash Point",
+                     "sub_entity_note": None}, REF)
+    assert (ent["sub_entity"], ent["sub_entity_raw"]) == ("Flashpoint", "Flash Point")
+
+
+def test_display_name_fixes_api_capitalisation():
+    assert display_name("ZERO/point") == "ZERO/POINT"
+    assert display_name("ALARMBOT") == "Alarmbot"
+    assert display_name("DIMENSIONAL DRIFT") == "Dimensional Drift"
+    assert display_name("Pick-me-up") == "Pick-Me-Up"
+    assert display_name("Viper's Pit") == "Viper's Pit"          # already normal: untouched
+    assert display_name("Tour De Force") == "Tour De Force"
