@@ -7,7 +7,7 @@
     parse(version)      lines -> change rows (one per stat change, per agent/ability)
     events(version)     lifecycle events: introduced, reworked, map pool in/out, disabled...
 """
-import csv, datetime, functools, json, pathlib, re, time
+import csv, datetime, difflib, functools, json, pathlib, re, time
 
 import requests
 from bs4 import BeautifulSoup, Tag
@@ -38,6 +38,53 @@ def fetch(version: str) -> None:          # version like "11-08"
     (RAW / f"{version}.html").write_text(resp.text, encoding="utf-8")
     _log_fetch(RAW, version, url)
     time.sleep(2)                          # be polite to the server
+
+
+def slug_candidates(version: str) -> list[str]:
+    """Riot's URLs aren't consistent about leading zeros: 1.0 is '1-0', 11.08 is '11-08',
+    4.04 may be '4-04' or '4-4'. Try the spellings in that order, without duplicates."""
+    m = re.fullmatch(r"(\d+)[-.](\d+)([a-z]?)", version)
+    if not m:
+        return [version]
+    major, minor, suffix = int(m[1]), int(m[2]), m[3]
+    out = []
+    for cand in (f"{major}-{minor:02d}{suffix}", f"{major}-{minor}{suffix}"):
+        if cand not in out:
+            out.append(cand)
+    return out
+
+
+def fetch_many(versions: list[str], skip_existing: bool = True) -> dict:
+    """Fetch several patches. A version that doesn't exist (404) is reported and skipped,
+    instead of stopping the whole run. Already-downloaded pages are kept as they are:
+    raw files are never re-fetched unless asked."""
+    result = {"fetched": [], "existing": [], "missing": [], "failed": []}
+    for version in versions:
+        if version in EXCLUDED_PATCHES:
+            continue
+        candidates = slug_candidates(version)
+        have = next((c for c in candidates if (RAW / f"{c}.html").exists()), None)
+        if skip_existing and have:
+            result["existing"].append(have)
+            continue
+        for slug in candidates:
+            try:
+                print(f"Fetching {slug}...")
+                fetch(slug)
+                result["fetched"].append(slug)
+                break
+            except requests.HTTPError as e:
+                if e.response is not None and e.response.status_code == 404:
+                    time.sleep(1)
+                    continue                   # try the next spelling
+                result["failed"].append(f"{slug}: {e}")
+                break
+            except requests.RequestException as e:
+                result["failed"].append(f"{slug}: {e}")
+                break
+        else:
+            result["missing"].append(version)
+    return result
 
 
 # Official name lists, used to recognise agents, weapons and maps in headings.
@@ -155,6 +202,9 @@ def extract(version: str) -> list[dict]:
     if not bodies:
         # Fail loudly: a silent fallback would mix site chrome into the data.
         raise ValueError(f"{version}: no article body found; the page layout may have changed")
+    # Only headings inside the article count: some pages have an <h2> in the footer,
+    # which would make every real bullet look like it came "before the first section".
+    page_has_sections = any(body.find("h2") for body in bodies)
     out = []
     for line_no, li in enumerate(li for body in bodies for li in body.find_all("li")):
         h2 = li.find_previous("h2")
@@ -169,6 +219,9 @@ def extract(version: str) -> list[dict]:
             "path": [own_text(p) for p in reversed(li.find_parents("li"))],
             "line": own_text(li),
             "has_children": li.find(["ul", "ol"]) is not None,
+            # Recent patches open with a TL;DR list before the first section heading.
+            # It repeats the detailed notes below, so it's tagged rather than counted twice.
+            "before_first_section": page_has_sections and h2 is None,
         })
     return out
 
@@ -240,11 +293,23 @@ def is_lead_in(text: str) -> bool:
     A bare label with a stray colon ("Cypher :") is not one."""
     return text.endswith(":") and len(text.rstrip(" :").split()) >= 2
 
+# A path item that starts like a sentence about a change is a statement, not a name:
+# "Changed to the signature ability slot", "Now reveals enemies hit".
+STATEMENT_START = re.compile(r"(?:changed|added|fixed|updated|removed|reworked|now|no longer|"
+                             rf"{DIR})\b", re.I)
+
+def is_name_like(text: str) -> bool:
+    """Path items become entity and ability names, and names are short. Long prose
+    ("Following up from our updates to Duelist in 8.11, ...") and change lines that have
+    sub-bullets ("Time to get a kill: 12s >>> 10s") are not names."""
+    return (len(text.split()) <= 12 and not re.search(r">>|→", text)
+            and not STATEMENT_START.match(text))
+
 def clean_path(path: list[str]) -> list[str]:
-    """Drop commentary, list lead-ins and "This applies to ..." bullets from the path,
-    and stray colons ("Cypher :" -> "Cypher")."""
+    """Keep only name-like items of the path, without list lead-ins or "This applies to ..."
+    bullets, and without stray colons ("Cypher :" -> "Cypher")."""
     return [p.rstrip(" :") for p in path
-            if not is_commentary(p) and not is_lead_in(p) and not parse_applies_to(p)]
+            if is_name_like(p) and not is_commentary(p) and not is_lead_in(p) and not parse_applies_to(p)]
 
 def find_direction(text: str):
     """The direction word closest to the numbers, i.e. the last one in the attribute text.
@@ -255,20 +320,43 @@ def find_direction(text: str):
     return found[-1] if found else None
 
 def split_marker(name: str) -> tuple[str, str | None]:
-    """'Trademark (C)' -> ('Trademark', 'C'); 'Storm Surge (New)' -> ('Storm Surge', 'new')."""
-    m = re.fullmatch(r"(?P<name>.+?)\s*\((?P<mark>[CQEX]|New)\)", name.strip(), re.I)
+    """'Trademark (C)' -> ('Trademark', 'C'); 'Storm Surge (New)' -> ('Storm Surge', 'new');
+    'Drift (Passive)' -> ('Drift', 'passive')."""
+    m = re.fullmatch(r"(?P<name>.+?)\s*\((?P<mark>[CQEX]|New|Passive)\)", name.strip(), re.I)
     if not m:
         return name.strip(), None
     mark = m["mark"]
-    return m["name"], ("new" if mark.lower() == "new" else mark.upper())
+    return m["name"], (mark.lower() if len(mark) > 1 else mark.upper())
 
-# One "Agent's Ability" item: a short name, 's, then a 1-3 word ability name.
+# One "Agent's Ability" item: a short name (1-2 words), 's, then a 1-3 word ability name.
 # Kept strict so ordinary sentences like "Fixed a bug where Cypher's tracers..." don't match.
-TARGET = re.compile(r"[\w/.-]+(?: [\w/.-]+)?'s [\w/.-]+(?: [\w/.-]+){0,2}")
+OWNER = r"[\w/.-]+(?: [\w/.-]+)?"
+ABILITY = r"[\w/.-]+(?: [\w/.-]+){0,2}"
+
+def target_items(text: str) -> list[str]:
+    """Split "Clove's Meddle , Deadlock's Gravnet and Barrier Mesh, and Viper's Poison Cloud ."
+    into its items. Curly apostrophes and stray spaces before commas are tidied first."""
+    t = re.sub(r"\s+([,.])", r"\1", text.replace("’", "'")).strip().rstrip(".")
+    return [p.strip() for p in re.split(r",\s*(?:and\s+)?|\s+and\s+", t) if p.strip()]
+
+def parse_target_items(text: str) -> list[tuple[str | None, str]]:
+    """Items -> (agent, ability). An item without an owner belongs to the last agent named:
+    "Deadlock's Gravnet and Barrier Mesh" -> (Deadlock, Gravnet), (Deadlock, Barrier Mesh).
+    Before any agent is named the owner is None, filled in later from the headings."""
+    out, owner = [], None
+    for item in target_items(text):
+        if "'s " in item:
+            owner, item = item.split("'s ", 1)
+        out.append((owner, item.strip()))
+    return out
 
 def is_target_list(text: str) -> bool:
-    """True for lines like "Fade's Prowler, Omen's Paranoia, Reyna's Leer"."""
-    return all(TARGET.fullmatch(part.strip()) for part in text.split(","))
+    """True for lines like "Fade's Prowler, Omen's Paranoia, Reyna's Leer" or "Gekko’s Wingman":
+    every item is a short name, and the first one names its agent."""
+    items = target_items(text)
+    if not items or "'s " not in items[0]:
+        return False
+    return all(re.fullmatch(rf"(?:{OWNER}'s )?{ABILITY}", i) for i in items)
 
 APPLIES_TO = re.compile(r"^(?:this|these|it)\s+(?:change\s+)?applies?\s+to\s+(?:both\s+)?(?P<list>.+?)\.?$", re.I)
 
@@ -278,12 +366,7 @@ def parse_applies_to(text: str):
     m = APPLIES_TO.match(text.strip())
     if not m:
         return None
-    names = [n.strip() for n in re.split(r",\s*|\s+and\s+", m["list"]) if n.strip()]
-    return [(None, n) for n in names] if names else None
-
-def parse_targets(text: str) -> list[tuple[str, str]]:
-    """"Fade's Prowler, Omen's Paranoia" -> [("Fade", "Prowler"), ("Omen", "Paranoia")]"""
-    return [tuple(part.strip().split("'s ", 1)) for part in text.split(",")]
+    return parse_target_items(m["list"]) or None
 
 def row(line: dict, change_type: str, attribute=None, old=None, new=None, amount=None,
         unit=None, direction=None, old_text=None, new_text=None) -> dict:
@@ -303,6 +386,8 @@ def row(line: dict, change_type: str, attribute=None, old=None, new=None, amount
         # "Slow" > "This applies to both Trademark and Tour De Force" > "Reduced duration 6s >>> 4s":
         # the targets can sit above the change, not only beside it
         "inherited_targets": next((t for t in map(parse_applies_to, line["path"]) if t), None),
+        "raw_path": list(line["path"]),       # used to group rows; not stored
+        "has_children": line["has_children"],
         "attribute": attribute.strip() if attribute else None,
         "old": old, "new": new, "amount": amount, "unit": unit or None,
         "old_text": old_text, "new_text": new_text,
@@ -330,6 +415,11 @@ def arrow_rule(m, line):
         attr = f"{attr} {m['rest'].strip()}"
     return [row(line, "numeric", attr, old=float(m["old"]), new=float(m["new"]),
                 unit=m["new_unit"] or m["old_unit"] or m["unit_word"], direction=direction)]
+
+def from_to_rule(m, line):
+    # "Missile speed increased from 7000 to 10000": a change written without an arrow
+    return [row(line, "numeric", m["attr"], old=float(m["old"]), new=float(m["new"]),
+                unit=m["new_unit"] or m["old_unit"], direction=m["dir"])]
 
 def by_amount_rule(m, line):
     # "Fire rate decreased by 57.5%": the size of the change, not the values
@@ -383,10 +473,12 @@ UNIT_WORD = rf"credits?|seconds?|meters?|{UNIT}"
 
 RULES = [
     (re.compile(rf"(?P<attr>.+?)(?:\s+(?P<dir>{DIR}))?(?:\s+up)?(?:\s+from)?\s+"
-                rf"(?P<old>{NUM})(?P<old_unit>{UNIT})\s*(?:>>>|→)\s*"
+                rf"(?P<old>{NUM})(?P<old_unit>{UNIT})\s*(?:>>>|>>|→)\s*"
                 rf"(?P<new>{NUM})(?P<new_unit>{UNIT})(?:\s+(?P<unit_word>seconds?|meters?|credits?)\b)?"
                 rf"(?:\s+(?P<rest>[a-z][^.;]*))?",
                 re.I), arrow_rule),
+    (re.compile(rf"(?P<attr>.+?)\s+(?P<dir>{DIR})\s+from\s+(?P<old>{NUM})(?P<old_unit>{UNIT})\s+to\s+"
+                rf"(?P<new>{NUM})(?P<new_unit>{UNIT})(?!\w)", re.I), from_to_rule),
     (re.compile(rf"(?P<attr>.+?)\s+(?P<dir>{DIR})\s+by\s+(?P<amount>{NUM})(?P<unit>{UNIT})(?!\w)", re.I),
      by_amount_rule),
     (re.compile(rf"(?P<attr>.+?)\s+(?P<dir>{DIR})\s+to\s+(?P<new>{NUM})(?P<unit>{UNIT})(?!\w)", re.I),
@@ -413,6 +505,9 @@ def parse_line(line: dict) -> list[dict]:
     if heading_info(line["section"], line["category"])[1] == "known_issues":
         return [row(line, "known_issue")]       # 0. bugs still in the game: not changes
 
+    if line.get("before_first_section"):
+        return [row(line, "summary")]           # 0b. the TL;DR list: repeats the details below
+
     for pattern, build in RULES:                 # 1. a real change, at any depth
         m = pattern.search(text)
         if m:
@@ -420,7 +515,7 @@ def parse_line(line: dict) -> list[dict]:
 
     if line["path"] and is_target_list(text):    # 2. "who this group applies to" (only inside a group)
         r = row(line, "applies_to")
-        r["targets"] = parse_targets(text)
+        r["targets"] = parse_target_items(text)
         return [r]
 
     same_agent = parse_applies_to(text) if line["path"] else None
@@ -436,8 +531,10 @@ def parse_line(line: dict) -> list[dict]:
     if is_commentary(text):                      # 3. designer prose
         return [row(line, "commentary")]
 
-    if line["has_children"]:                     # 4. a label like "Breach" or "Nearsights"
-        return []
+    if line["has_children"] and len(text.split()) < 4:
+        return []                                # 4. a label like "Breach" or "Nearsights"
+    # A longer bullet with children is a statement whose children say who it applies to:
+    # "Certain Agent ability deployables can now be concussed." > "Gekko’s Wingman", ...
 
     return [row(line, "qualitative")]            # 5. a change in words, e.g. "now reveals enemies"
 
@@ -461,13 +558,33 @@ def official_ability(agent: str, name: str | None, ref: dict):
     matches = [ab for ab in ref["agent_abilities"].get(agent, []) if name_key(ab) == name_key(name)]
     return matches[0] if len(matches) == 1 else None
 
+# Group labels that sit where an ability name would: "VFX Improvements", "Quality of Life".
+GENERIC_LABEL = re.compile(r"\b(?:improvements?|quality of life|general|bug fix(?:es)?|updates?|"
+                           r"adjustments?|changes?|misc(?:ellaneous)?|other)\b", re.I)
+
 def canonical(ent: dict, ref: dict) -> dict:
-    """Use the current official spelling for the ability, keeping what the page said."""
+    """Use the current official spelling for the ability, keeping what the page said.
+    A group label in the ability's place is dropped (sub_entity_raw still has it)."""
     raw = ent["sub_entity"]
     if ent["entity_type"] == "agent" and raw:
         official = official_ability(ent["entity"], raw, ref)
-        ent = {**ent, "sub_entity": official or raw.strip(" <>:-")}
+        if official:
+            ent = {**ent, "sub_entity": official}
+        elif GENERIC_LABEL.search(raw) and len(raw.split()) <= 4:
+            ent = {**ent, "sub_entity": None}
+        else:
+            ent = {**ent, "sub_entity": raw.strip(" <>:-")}
     return {**ent, "sub_entity_raw": raw}
+
+def official_agent(name: str | None, ref: dict):
+    """Official agent name, tolerating case and small typos in the notes ("Pheonix")."""
+    if not name:
+        return None
+    key = norm(name)
+    if key in ref["agent"]:
+        return ref["agent"][key]
+    close = difflib.get_close_matches(key, list(ref["agent"]), n=1, cutoff=0.8)
+    return ref["agent"][close[0]] if close else None
 
 # Different spellings of the same stat -> one name. Matched on the lower-cased attribute.
 # Words that change the meaning stay: "fire rate increase" (a % bonus) and
@@ -544,29 +661,37 @@ def parse(version: str, ref: dict | None = None) -> list[dict]:
     ref = ref or load_reference()
     rows = [r for line in extract(version) for r in parse_line(line)]
 
-    # Pass 1: find shared groups and who they apply to. The key includes the section and
-    # heading: 5.12 has a "Slow" group under Chamber and another under Assist Tail Tuning.
-    def group_key(r):
-        return (r["section"], r["category"], tuple(r["path"]))
-    targets = {group_key(r): r["targets"] for r in rows if r["change_type"] == "applies_to"}
+    # Pass 1: find who each group of bullets applies to. A group is identified by its section,
+    # heading and the full list of bullets above it (raw, not cleaned: two different groups
+    # must never share a key). Targets can be written three ways, all handled below:
+    #   beside the change:  Nearsights > [Fade's Prowler, Omen's Paranoia] + [radius 5 >>> 7m]
+    #   above the change:   Slow > This applies to both Trademark and Tour De Force > [6s >>> 4s]
+    #   below the change:   Certain deployables can now be concussed. > [Gekko's Wingman] [Raze's Boom Bot]
+    def group_key(r, path):
+        return (r["section"], r["category"], tuple(path))
+    targets = {}
+    for r in rows:
+        if r["change_type"] == "applies_to":
+            targets.setdefault(group_key(r, r["raw_path"]), []).extend(r["targets"])
 
     # Pass 2: resolve each row's entity, copying shared changes to every target
     out = []
     for r in rows:
         if r["change_type"] == "applies_to":
             continue
-        key = group_key(r)
+        raw_path = r.pop("raw_path")
+        has_children = r.pop("has_children")
         path = tuple(r.pop("path"))
         inherited = r.pop("inherited_targets")
         r["attribute_raw"] = r["attribute"]      # what the rule read, before any clean-up
-        group = targets.get(key) or inherited
-        if group:                                # shared effect, e.g. Nearsights, or Chamber's Slow
-            for agent, ability in group:
-                if agent is None:                # "This applies to both ...": agent from the headings
-                    agent = resolve(r["category"], path, ref)["entity"]
-                ent = {"entity_type": "agent", "entity": ref["agent"].get(norm(agent or ""), agent),
-                       "sub_entity": ability, "sub_entity_note": None}
-                out.append(finish({**r, **canonical(ent, ref), "shared_group": path[-1] if path else None}, ref))
+        below = targets.get(group_key(r, raw_path + [r["raw_text"]])) if has_children else None
+        beside = targets.get(group_key(r, raw_path))
+        group = below or beside or inherited
+        if group:
+            for owner, ability in group:
+                ent = target_entity(owner, ability, r["category"], path, ref)
+                shared = None if below else (path[-1] if path else None)   # below: this row is the statement
+                out.append(finish({**r, **canonical(ent, ref), "shared_group": shared}, ref))
         else:                                    # e.g. Breach > Fault Line, or Chamber heading
             ent = resolve(r["category"], path, ref)
             hit = None
@@ -579,6 +704,20 @@ def parse(version: str, ref: dict | None = None) -> list[dict]:
                     r["attribute"] = r["attribute"][len(ability):].strip() or r["attribute"]
             out.append(finish({**r, **canonical(ent, ref), "shared_group": None}, ref))
     return out
+
+
+def target_entity(owner, ability, category, path, ref) -> dict:
+    """The agent a target belongs to: named in the list ("Pheonix's Hot Hands", typo and all),
+    else the only agent with that ability ("Barrier Mesh" -> Deadlock), else the headings."""
+    agent = official_agent(owner, ref)
+    if not agent:
+        hit = ref["ability"].get(norm(ability))
+        agent = hit[0] if hit else None
+    if not agent:
+        res = resolve(category, path, ref)
+        agent = res["entity"] if res["entity_type"] == "agent" else None
+    return {"entity_type": "agent" if agent else None, "entity": agent,
+            "sub_entity": ability, "sub_entity_note": None}
 
 
 def finish(r: dict, ref: dict) -> dict:

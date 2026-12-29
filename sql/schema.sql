@@ -126,13 +126,14 @@ WHERE c.change_type IN ('numeric', 'relative', 'new_value')
           AND o.attribute = c.attribute AND o.shared_group IS NULL
           AND o.change_type IN ('numeric', 'relative', 'new_value')));
 
--- How much of each patch the parser understood. Commentary and known issues aren't changes.
+-- How much of each patch the parser understood. Commentary, known issues and the TL;DR
+-- summary at the top of recent patches aren't changes (the summary repeats the details).
 CREATE OR REPLACE VIEW parse_coverage AS
 SELECT
     game,
     patch,
-    count(*) FILTER (WHERE change_type NOT IN ('commentary', 'known_issue', 'qualitative')) AS n_structured,
-    count(*) FILTER (WHERE change_type NOT IN ('commentary', 'known_issue'))                AS n_changes,
+    count(*) FILTER (WHERE change_type NOT IN ('commentary', 'known_issue', 'summary', 'qualitative')) AS n_structured,
+    count(*) FILTER (WHERE change_type NOT IN ('commentary', 'known_issue', 'summary'))                AS n_changes,
     round(n_structured / nullif(n_changes, 0), 3)                                            AS coverage
 FROM changes
 GROUP BY game, patch;
@@ -156,5 +157,5 @@ SELECT c.game, c.entity AS agent, c.sub_entity AS ability, count(*) AS n_rows,
 FROM changes c
 LEFT JOIN abilities a ON a.game = c.game AND a.agent = c.entity AND a.ability = c.sub_entity
 WHERE c.entity_type = 'agent' AND c.sub_entity IS NOT NULL AND a.ability IS NULL
-  AND c.change_type NOT IN ('commentary', 'known_issue')
+  AND c.change_type NOT IN ('commentary', 'known_issue', 'summary')
 GROUP BY ALL;

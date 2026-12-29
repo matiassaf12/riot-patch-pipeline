@@ -1,7 +1,8 @@
 from pipeline.sources.valorant import (
     parse_line, heading_info, patch_order, split_marker, resolve, reference_from_api,
     ability_prefix, events, name_key, official_ability, canonical, display_name,
-    canonical_attribute, split_ability, parse_applies_to, finish)
+    canonical_attribute, split_ability, parse_applies_to, finish, slug_candidates,
+    parse_target_items, is_target_list, official_agent, target_entity, clean_path)
 
 # A tiny stand-in for the official name lists, so tests never need the internet.
 REF = reference_from_api(
@@ -9,7 +10,9 @@ REF = reference_from_api(
                     + [{"displayName": "Breach", "abilities": [{"displayName": "Flashpoint"}, {"displayName": "Fault Line"}]},
                        {"displayName": "Skye", "abilities": [{"displayName": "Seekers"}]},
                        {"displayName": "Clove", "abilities": [{"displayName": "Pick-Me-Up"}]},
-                       {"displayName": "KAY/O", "abilities": [{"displayName": "FRAG/ment"}, {"displayName": "NULL/cmd"}]}]
+                       {"displayName": "KAY/O", "abilities": [{"displayName": "FRAG/ment"}, {"displayName": "NULL/cmd"}]},
+                       {"displayName": "Deadlock", "abilities": [{"displayName": "Gravnet"}, {"displayName": "Barrier Mesh"}]},
+                       {"displayName": "Phoenix", "abilities": [{"displayName": "Hot Hands"}]}]
                     + [{"displayName": "Sage", "abilities": [{"displayName": "Healing Orb"}, {"displayName": "Slow Orb"}]},
                        {"displayName": "Viper", "abilities": [{"displayName": "Slow Orb"}]}]},
     weapons={"data": [{"displayName": n} for n in ["Spectre", "Vandal"]]},
@@ -342,3 +345,102 @@ def test_applies_to_above_the_change_is_inherited():
                              ["Slow", "This applies to both Trademark and Tour De Force"], category="Chamber")))
     assert r["path"] == ["Slow"]
     assert r["inherited_targets"] == [(None, "Trademark"), (None, "Tour De Force")]
+
+
+def test_slug_candidates_cover_both_spellings():
+    assert slug_candidates("4-4") == ["4-04", "4-4"]
+    assert slug_candidates("4.04") == ["4-04", "4-4"]
+    assert slug_candidates("11-08") == ["11-08", "11-8"]
+    assert slug_candidates("1-0") == ["1-00", "1-0"]
+    assert slug_candidates("7-04b") == ["7-04b", "7-4b"]
+
+
+# --- more arrow styles -----------------------------------------------------------
+
+def test_two_character_arrow():
+    r = only(parse_line(line("Reclaim timer increased 15s >> 20s", ["Gekko", "Globule"])))
+    assert (r["attribute"], r["old"], r["new"], r["unit"]) == ("Reclaim timer", 15, 20, "s")
+
+
+def test_from_to_without_arrow():
+    r = only(parse_line(line("Missile speed increased from 7000 to 10000", ["Gekko", "Dizzy"])))
+    assert (r["change_type"], r["attribute"], r["old"], r["new"], r["direction"]) == \
+           ("numeric", "Missile speed", 7000, 10000, "increased")
+
+
+# --- target lists ----------------------------------------------------------------------
+
+def test_target_items_carry_the_owner_and_tidy_up():
+    text = "Clove's Meddle , Deadlock's Gravnet and Barrier Mesh , Pheonix's Hot Hands , and Viper's Poison Cloud ."
+    assert parse_target_items(text) == [("Clove", "Meddle"), ("Deadlock", "Gravnet"), ("Deadlock", "Barrier Mesh"),
+                                        ("Pheonix", "Hot Hands"), ("Viper", "Poison Cloud")]
+
+
+def test_curly_apostrophe_single_target():
+    assert is_target_list("Gekko’s Wingman")
+    assert not is_target_list("Fixed a bug where Cypher’s tracers stayed visible after death")
+
+
+def test_agent_typo_in_the_notes():
+    assert official_agent("Pheonix", REF) == "Phoenix"
+    assert official_agent("Sentinels", REF) is None
+
+
+def test_target_without_owner_found_by_ability():
+    assert target_entity(None, "Barrier Mesh", "BUG FIXES", ("Agents",), REF)["entity"] == "Deadlock"
+
+
+def test_target_without_owner_never_becomes_a_fake_agent():
+    ent = target_entity(None, "Mystery Thing", "BUG FIXES", ("Agents",), REF)
+    assert (ent["entity_type"], ent["entity"]) == (None, None)
+
+
+# --- paths, labels, summary ------------------------------------------------------------
+
+def test_path_drops_prose_and_change_lines():
+    path = ["Phoenix", "Following up from our updates to Duelist in 8.11, we are taking an opportunity to let Phoenix shine",
+            "Time to get a kill: 12s >>> 10s"]
+    assert clean_path(path) == ["Phoenix"]
+
+
+def test_generic_label_is_not_an_ability():
+    ent = canonical({"entity_type": "agent", "entity": "Breach", "sub_entity": "VFX Improvements",
+                     "sub_entity_note": None}, REF)
+    assert (ent["sub_entity"], ent["sub_entity_raw"]) == (None, "VFX Improvements")
+
+
+def test_passive_marker():
+    assert split_marker("Drift (Passive)") == ("Drift", "passive")
+
+
+def test_tldr_before_first_section_is_summary():
+    l = {**line("Harbor ability adjustments", category=None), "before_first_section": True}
+    assert only(parse_line(l))["change_type"] == "summary"
+
+
+def test_long_parent_with_target_children_is_kept():
+    r = only(parse_line(line("Certain Agent ability deployables can now be concussed.", has_children=True)))
+    assert r["change_type"] == "qualitative"
+    assert parse_line(line("Breach", has_children=True)) == []
+
+
+def test_footer_heading_does_not_make_everything_a_summary(tmp_path, monkeypatch):
+    import pipeline.sources.valorant as v
+    html = ('<div data-testid="rich-text-html"><ul><li>Cooldown increased from 40s → 60s</li></ul></div>'
+            '<footer><h2>More news</h2></footer>')
+    (tmp_path / "9-99.html").write_text(html, encoding="utf-8")
+    monkeypatch.setattr(v, "RAW", tmp_path)
+    assert [l["before_first_section"] for l in v.extract("9-99")] == [False]
+
+
+def test_bullets_before_the_first_article_heading_are_summary(tmp_path, monkeypatch):
+    import pipeline.sources.valorant as v
+    html = ('<div data-testid="rich-text-html"><ul><li>Harbor ability adjustments</li></ul>'
+            '<h2>AGENT UPDATES</h2><ul><li>Cove cooldown decreased 40s >> 30s</li></ul></div>')
+    (tmp_path / "9-98.html").write_text(html, encoding="utf-8")
+    monkeypatch.setattr(v, "RAW", tmp_path)
+    assert [l["before_first_section"] for l in v.extract("9-98")] == [True, False]
+
+
+def test_statement_in_the_path_is_not_a_name():
+    assert clean_path(["Phoenix", "Curveball", "Changed to the signature ability slot"]) == ["Phoenix", "Curveball"]

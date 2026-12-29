@@ -57,7 +57,8 @@ def cmd_coverage(con=None) -> None:
     """).fetchall()
     print(f"\n{'patch':>7} {'structured':>10} {'changes':>8} {'coverage':>9}")
     for patch, structured, changes, coverage in rows:
-        print(f"{patch:>7} {structured:>10} {changes:>8} {coverage:>9.0%}")
+        shown = f"{coverage:.0%}" if coverage is not None else "-"     # a patch with no changes at all
+        print(f"{patch:>7} {structured:>10} {changes:>8} {shown:>9}")
 
 
 # view name -> what a row in it means
@@ -81,7 +82,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m pipeline", description="VALORANT patch-notes pipeline")
     sub = parser.add_subparsers(dest="command", required=True)
     p_fetch = sub.add_parser("fetch", help="download patch pages")
-    p_fetch.add_argument("versions", nargs="+", help="versions as in the URL, e.g. 11-08")
+    p_fetch.add_argument("versions", nargs="+", help="versions like 11-08 or 4.04")
+    p_fetch.add_argument("--refetch", action="store_true", help="download again even if already saved")
     sub.add_parser("reference", help="download official agent, weapon and map names")
     p_load = sub.add_parser("load", help="parse downloaded patches into the database")
     p_load.add_argument("versions", nargs="*", help="default: every downloaded patch")
@@ -90,9 +92,13 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "fetch":
-        for v in args.versions:
-            print(f"Fetching {v}...")
-            valorant.fetch(v)
+        r = valorant.fetch_many(args.versions, skip_existing=not args.refetch)
+        print(f"\nfetched {len(r['fetched'])}, already had {len(r['existing'])}, "
+              f"not found {len(r['missing'])}, failed {len(r['failed'])}")
+        for v in r["missing"]:
+            print(f"   not found: {v}  (no page under any spelling: probably not a real patch number)")
+        for f in r["failed"]:
+            print(f"   failed:    {f}")
     elif args.command == "reference":
         valorant.fetch_reference()
     elif args.command == "load":
