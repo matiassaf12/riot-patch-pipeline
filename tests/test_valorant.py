@@ -1,13 +1,15 @@
 from pipeline.sources.valorant import (
     parse_line, heading_info, patch_order, split_marker, resolve, reference_from_api,
-    ability_prefix, events, name_key, official_ability, canonical, display_name)
+    ability_prefix, events, name_key, official_ability, canonical, display_name,
+    canonical_attribute, split_ability, parse_applies_to, finish)
 
 # A tiny stand-in for the official name lists, so tests never need the internet.
 REF = reference_from_api(
-    agents={"data": [{"displayName": n, "abilities": []} for n in ["Chamber", "Harbor", "KAY/O"]]
+    agents={"data": [{"displayName": n, "abilities": []} for n in ["Chamber", "Harbor"]]
                     + [{"displayName": "Breach", "abilities": [{"displayName": "Flashpoint"}, {"displayName": "Fault Line"}]},
                        {"displayName": "Skye", "abilities": [{"displayName": "Seekers"}]},
-                       {"displayName": "Clove", "abilities": [{"displayName": "Pick-Me-Up"}]}]
+                       {"displayName": "Clove", "abilities": [{"displayName": "Pick-Me-Up"}]},
+                       {"displayName": "KAY/O", "abilities": [{"displayName": "FRAG/ment"}, {"displayName": "NULL/cmd"}]}]
                     + [{"displayName": "Sage", "abilities": [{"displayName": "Healing Orb"}, {"displayName": "Slow Orb"}]},
                        {"displayName": "Viper", "abilities": [{"displayName": "Slow Orb"}]}]},
     weapons={"data": [{"displayName": n} for n in ["Spectre", "Vandal"]]},
@@ -294,3 +296,49 @@ def test_display_name_fixes_api_capitalisation():
     assert display_name("Pick-me-up") == "Pick-Me-Up"
     assert display_name("Viper's Pit") == "Viper's Pit"          # already normal: untouched
     assert display_name("Tour De Force") == "Tour De Force"
+
+
+# --- words after the numbers, ability inside the attribute ----------------------
+
+def test_arrow_keeps_words_after_the_numbers():
+    r = only(parse_line(line("Aftershock now deals 250% >>> 100% damage to non-players", category="Breach")))
+    assert (r["attribute"], r["old"], r["new"], r["unit"]) == \
+           ("Aftershock now deals damage to non-players", 250, 100, "%")
+
+
+def test_split_ability_out_of_attribute():
+    assert split_ability("KAY/O", "Fragment now deals damage to non-players", REF) == \
+           ("FRAG/MENT", "now deals damage to non-players")
+    assert split_ability("Breach", "Concuss duration", REF) == (None, "Concuss duration")
+
+
+def test_finish_moves_ability_and_cleans_attribute():
+    r = finish({"entity_type": "agent", "entity": "KAY/O", "sub_entity": None,
+                "attribute": "Fragment now deals damage to non-players"}, REF)
+    assert (r["sub_entity"], r["attribute"]) == ("FRAG/MENT", "damage to non-players")
+
+
+# --- attribute names -------------------------------------------------------------
+
+def test_canonical_attribute():
+    assert canonical_attribute("Ult points") == "ultimate points"
+    assert canonical_attribute("Ultimate Points") == "ultimate points"
+    assert canonical_attribute("Firing rate modifier") == "fire rate modifier"
+    assert canonical_attribute("Cooldown") == "cooldown"
+    assert canonical_attribute("fire rate increase") == "fire rate increase"     # a % bonus: kept distinct
+
+
+# --- "This applies to both ..." --------------------------------------------------
+
+def test_applies_to_both_abilities_of_one_agent():
+    assert parse_applies_to("This applies to both Trademark and Tour De Force") == \
+           [(None, "Trademark"), (None, "Tour De Force")]
+    r = only(parse_line(line("This applies to both Trademark and Tour De Force", ["Slow"], category="Chamber")))
+    assert r["change_type"] == "applies_to"
+
+
+def test_applies_to_above_the_change_is_inherited():
+    r = only(parse_line(line("Reduced duration 6s >>> 4s",
+                             ["Slow", "This applies to both Trademark and Tour De Force"], category="Chamber")))
+    assert r["path"] == ["Slow"]
+    assert r["inherited_targets"] == [(None, "Trademark"), (None, "Tour De Force")]

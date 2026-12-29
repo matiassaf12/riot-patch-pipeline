@@ -96,3 +96,14 @@ def test_unknown_ability_is_reported(con):
                    change(1, entity="Harbor", sub_entity="High Tide")], [])
     assert con.execute("SELECT agent, ability, n_rows FROM dq_unknown_abilities").fetchall() == \
            [("Harbor", "Cascade", 1)]
+
+
+def test_shared_copy_hidden_when_agent_states_it_too(con):
+    own = change(0, attribute="concuss duration", old=3.5, new=2.5)
+    shared = change(1, attribute="concuss duration", old=None, new=2.5, shared_group="Concuss")
+    other = change(2, entity="Gekko", sub_entity="Wingman", attribute="concuss duration",
+                   old=None, new=2.5, shared_group="Concuss")
+    db.load_patch(con, "valorant", "11-08", "11.08", [own, shared, other], [])
+    assert con.execute("SELECT entity, old_value FROM stat_changes ORDER BY line_no").fetchall() == \
+           [("Breach", 3.5), ("Gekko", None)]
+    assert count(con, "changes") == 3                                     # nothing deleted

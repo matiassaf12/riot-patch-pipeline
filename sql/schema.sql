@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS changes (
     sub_entity_note  TEXT,                       -- keybind 'C'/'Q'/'E'/'X', or 'new' for a new ability
     shared_group     TEXT,                       -- 'Nearsights' when copied from a shared change
     change_type      TEXT    NOT NULL,           -- 'numeric', 'new_value', 'relative', 'bug_fix', 'added', ...
-    attribute        TEXT,                       -- 'Cooldown'
+    attribute        TEXT,                       -- one spelling per stat, lower case: 'ultimate points'
+    attribute_raw    TEXT,                       -- what the bullet said: 'Ult points'
     old_value        DOUBLE,                     -- 40     NULL when the notes don't say
     new_value        DOUBLE,                     -- 60
     amount           DOUBLE,                     -- 57.5   for "decreased by 57.5%"
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS changes (
 
 -- Databases built before sub_entity_raw existed get the column added (a tiny migration).
 ALTER TABLE changes ADD COLUMN IF NOT EXISTS sub_entity_raw TEXT;
+ALTER TABLE changes ADD COLUMN IF NOT EXISTS attribute_raw TEXT;
 
 -- Lifecycle facts, separate from stat changes: introduced, reworked, map pool in/out,
 -- disabled / re-enabled. source is 'patch_notes' or the URL of a curated entry.
@@ -113,7 +115,16 @@ SELECT
 FROM changes c
 JOIN patches p USING (game, patch)
 WHERE c.change_type IN ('numeric', 'relative', 'new_value')
-  AND c.entity_type IS NOT NULL;
+  AND c.entity_type IS NOT NULL
+  -- A copy from a shared group ("Concuss: duration decreased to 2.5s" for Breach, Gekko, ...)
+  -- is hidden when the agent's own section states the same stat in the same patch
+  -- ("Fault Line: Concuss duration 3.5s -> 2.5s"), which says more. The copy stays in `changes`.
+  AND NOT (c.shared_group IS NOT NULL AND EXISTS (
+        SELECT 1 FROM changes o
+        WHERE o.game = c.game AND o.patch = c.patch AND o.platform = c.platform
+          AND o.entity = c.entity AND o.sub_entity IS NOT DISTINCT FROM c.sub_entity
+          AND o.attribute = c.attribute AND o.shared_group IS NULL
+          AND o.change_type IN ('numeric', 'relative', 'new_value')));
 
 -- How much of each patch the parser understood. Commentary and known issues aren't changes.
 CREATE OR REPLACE VIEW parse_coverage AS

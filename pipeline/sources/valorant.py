@@ -241,8 +241,10 @@ def is_lead_in(text: str) -> bool:
     return text.endswith(":") and len(text.rstrip(" :").split()) >= 2
 
 def clean_path(path: list[str]) -> list[str]:
-    """Drop commentary and list lead-ins from the path, and stray colons ("Cypher :" -> "Cypher")."""
-    return [p.rstrip(" :") for p in path if not is_commentary(p) and not is_lead_in(p)]
+    """Drop commentary, list lead-ins and "This applies to ..." bullets from the path,
+    and stray colons ("Cypher :" -> "Cypher")."""
+    return [p.rstrip(" :") for p in path
+            if not is_commentary(p) and not is_lead_in(p) and not parse_applies_to(p)]
 
 def find_direction(text: str):
     """The direction word closest to the numbers, i.e. the last one in the attribute text.
@@ -268,6 +270,17 @@ def is_target_list(text: str) -> bool:
     """True for lines like "Fade's Prowler, Omen's Paranoia, Reyna's Leer"."""
     return all(TARGET.fullmatch(part.strip()) for part in text.split(","))
 
+APPLIES_TO = re.compile(r"^(?:this|these|it)\s+(?:change\s+)?applies?\s+to\s+(?:both\s+)?(?P<list>.+?)\.?$", re.I)
+
+def parse_applies_to(text: str):
+    """"This applies to both Trademark and Tour De Force" -> [(None, "Trademark"), (None, "Tour De Force")].
+    The agent is None here and filled in from the headings in parse()."""
+    m = APPLIES_TO.match(text.strip())
+    if not m:
+        return None
+    names = [n.strip() for n in re.split(r",\s*|\s+and\s+", m["list"]) if n.strip()]
+    return [(None, n) for n in names] if names else None
+
 def parse_targets(text: str) -> list[tuple[str, str]]:
     """"Fade's Prowler, Omen's Paranoia" -> [("Fade", "Prowler"), ("Omen", "Paranoia")]"""
     return [tuple(part.strip().split("'s ", 1)) for part in text.split(",")]
@@ -284,8 +297,12 @@ def row(line: dict, change_type: str, attribute=None, old=None, new=None, amount
         "patch_order": patch_order(line["patch"]),
         "platform": platform,
         "topic": topic,
+        "section": line["section"],
         "category": line["category"],
         "path": clean_path(line["path"]),     # resolved into entity/sub_entity in parse()
+        # "Slow" > "This applies to both Trademark and Tour De Force" > "Reduced duration 6s >>> 4s":
+        # the targets can sit above the change, not only beside it
+        "inherited_targets": next((t for t in map(parse_applies_to, line["path"]) if t), None),
         "attribute": attribute.strip() if attribute else None,
         "old": old, "new": new, "amount": amount, "unit": unit or None,
         "old_text": old_text, "new_text": new_text,
@@ -309,6 +326,8 @@ def arrow_rule(m, line):
     if "," in attr:
         attr = attr.rsplit(",", 1)[1]
     attr = re.sub(rf"^\s*(?:{DIR})\s+", "", attr, flags=re.I)
+    if m["rest"]:                          # "Aftershock now deals" + "damage to non-players"
+        attr = f"{attr} {m['rest'].strip()}"
     return [row(line, "numeric", attr, old=float(m["old"]), new=float(m["new"]),
                 unit=m["new_unit"] or m["old_unit"] or m["unit_word"], direction=direction)]
 
@@ -365,7 +384,8 @@ UNIT_WORD = rf"credits?|seconds?|meters?|{UNIT}"
 RULES = [
     (re.compile(rf"(?P<attr>.+?)(?:\s+(?P<dir>{DIR}))?(?:\s+up)?(?:\s+from)?\s+"
                 rf"(?P<old>{NUM})(?P<old_unit>{UNIT})\s*(?:>>>|→)\s*"
-                rf"(?P<new>{NUM})(?P<new_unit>{UNIT})(?:\s+(?P<unit_word>seconds?|meters?|credits?)\b)?",
+                rf"(?P<new>{NUM})(?P<new_unit>{UNIT})(?:\s+(?P<unit_word>seconds?|meters?|credits?)\b)?"
+                rf"(?:\s+(?P<rest>[a-z][^.;]*))?",
                 re.I), arrow_rule),
     (re.compile(rf"(?P<attr>.+?)\s+(?P<dir>{DIR})\s+by\s+(?P<amount>{NUM})(?P<unit>{UNIT})(?!\w)", re.I),
      by_amount_rule),
@@ -401,6 +421,12 @@ def parse_line(line: dict) -> list[dict]:
     if line["path"] and is_target_list(text):    # 2. "who this group applies to" (only inside a group)
         r = row(line, "applies_to")
         r["targets"] = parse_targets(text)
+        return [r]
+
+    same_agent = parse_applies_to(text) if line["path"] else None
+    if same_agent:                               # 2a. "This applies to both Trademark and Tour De Force"
+        r = row(line, "applies_to")
+        r["targets"] = same_agent
         return [r]
 
     if line["path"] and is_lead_in(line["path"][-1]) and not line["has_children"]:
@@ -442,6 +468,39 @@ def canonical(ent: dict, ref: dict) -> dict:
         official = official_ability(ent["entity"], raw, ref)
         ent = {**ent, "sub_entity": official or raw.strip(" <>:-")}
     return {**ent, "sub_entity_raw": raw}
+
+# Different spellings of the same stat -> one name. Matched on the lower-cased attribute.
+# Words that change the meaning stay: "fire rate increase" (a % bonus) and
+# "fire rate modifier" (a multiplier) are different measurements, so they stay different.
+ATTRIBUTE_ALIASES = {
+    "ult points": "ultimate points",
+    "ult point cost": "ultimate points",
+    "ultimate point cost": "ultimate points",
+    "cd": "cooldown",
+    "firing rate": "fire rate",
+    "firing rate modifier": "fire rate modifier",
+    "hp": "health",
+}
+
+def canonical_attribute(attr: str | None) -> str | None:
+    """One spelling per stat, in lower case, so searches don't depend on capitalisation."""
+    if not attr:
+        return None
+    a = re.sub(r"\s+", " ", attr.replace("’", "'")).strip(" :,-").lower()
+    a = re.sub(r"^(?:now\s+)?(?:deals|has|does)\s+", "", a)       # "now deals damage to ..." -> "damage to ..."
+    return ATTRIBUTE_ALIASES.get(a, a) or None
+
+def split_ability(agent: str, attr: str | None, ref: dict):
+    """"Aftershock now deals damage ..." under a Breach heading -> ("Aftershock", "now deals damage ...").
+    Only this agent's abilities are tried, so spelling-proof matching is safe here."""
+    if not attr:
+        return None, attr
+    words = attr.split()
+    for k in range(min(4, len(words)), 0, -1):                 # longest ability name first
+        found = official_ability(agent, " ".join(words[:k]), ref)
+        if found:
+            return found, " ".join(words[k:]) or attr
+    return None, attr
 
 def resolve(category, path, ref) -> dict:
     """Find the first known agent, weapon or map in the headings and path.
@@ -485,20 +544,29 @@ def parse(version: str, ref: dict | None = None) -> list[dict]:
     ref = ref or load_reference()
     rows = [r for line in extract(version) for r in parse_line(line)]
 
-    # Pass 1: find shared groups and who they apply to
-    targets = {tuple(r["path"]): r["targets"] for r in rows if r["change_type"] == "applies_to"}
+    # Pass 1: find shared groups and who they apply to. The key includes the section and
+    # heading: 5.12 has a "Slow" group under Chamber and another under Assist Tail Tuning.
+    def group_key(r):
+        return (r["section"], r["category"], tuple(r["path"]))
+    targets = {group_key(r): r["targets"] for r in rows if r["change_type"] == "applies_to"}
 
     # Pass 2: resolve each row's entity, copying shared changes to every target
     out = []
     for r in rows:
         if r["change_type"] == "applies_to":
             continue
+        key = group_key(r)
         path = tuple(r.pop("path"))
-        if path in targets:                      # shared effect, e.g. Nearsights
-            for agent, ability in targets[path]:
-                ent = {"entity_type": "agent", "entity": ref["agent"].get(norm(agent), agent),
+        inherited = r.pop("inherited_targets")
+        r["attribute_raw"] = r["attribute"]      # what the rule read, before any clean-up
+        group = targets.get(key) or inherited
+        if group:                                # shared effect, e.g. Nearsights, or Chamber's Slow
+            for agent, ability in group:
+                if agent is None:                # "This applies to both ...": agent from the headings
+                    agent = resolve(r["category"], path, ref)["entity"]
+                ent = {"entity_type": "agent", "entity": ref["agent"].get(norm(agent or ""), agent),
                        "sub_entity": ability, "sub_entity_note": None}
-                out.append({**r, **canonical(ent, ref), "shared_group": path[-1]})
+                out.append(finish({**r, **canonical(ent, ref), "shared_group": path[-1] if path else None}, ref))
         else:                                    # e.g. Breach > Fault Line, or Chamber heading
             ent = resolve(r["category"], path, ref)
             hit = None
@@ -509,8 +577,20 @@ def parse(version: str, ref: dict | None = None) -> list[dict]:
                 ent = {"entity_type": "agent", "entity": agent, "sub_entity": ability, "sub_entity_note": None}
                 if r["attribute"] and norm(r["attribute"]).startswith(norm(ability)):
                     r["attribute"] = r["attribute"][len(ability):].strip() or r["attribute"]
-            out.append({**r, **canonical(ent, ref), "shared_group": None})
+            out.append(finish({**r, **canonical(ent, ref), "shared_group": None}, ref))
     return out
+
+
+def finish(r: dict, ref: dict) -> dict:
+    """Last clean-up of a resolved row: pull an ability out of the attribute if the
+    bullet named it there, then give the attribute its one canonical spelling."""
+    attr = r["attribute"]
+    if r["entity_type"] == "agent" and not r["sub_entity"] and attr:
+        ability, rest = split_ability(r["entity"], attr, ref)
+        if ability:
+            r = {**r, "sub_entity": ability}
+            attr = rest
+    return {**r, "attribute": canonical_attribute(attr)}
 
 
 # =============================================================================

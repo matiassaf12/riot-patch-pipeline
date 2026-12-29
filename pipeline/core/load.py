@@ -21,7 +21,7 @@ CHANGE_COLUMNS = {
     "entity_type": "entity_type", "entity": "entity",
     "sub_entity": "sub_entity", "sub_entity_raw": "sub_entity_raw",
     "sub_entity_note": "sub_entity_note", "shared_group": "shared_group",
-    "change_type": "change_type", "attribute": "attribute",
+    "change_type": "change_type", "attribute": "attribute", "attribute_raw": "attribute_raw",
     "old": "old_value", "new": "new_value", "amount": "amount", "unit": "unit",
     "old_text": "old_text", "new_text": "new_text", "direction": "direction",
     "category": "category", "raw_text": "raw_text",
