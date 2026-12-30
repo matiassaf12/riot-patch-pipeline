@@ -70,6 +70,8 @@ STAT_EFFECTS = pathlib.Path("data/reference/stat_effects.csv")
 CHECKS = {
     "dq_direction_mismatch": ("Riot's wording and the numbers disagree", True),
     "dq_continuity": ("a change starts from a value the previous patch didn't leave", True),
+    "dq_continuity_across_gaps": ("a change after a gap doesn't start where the stat was last left "
+                                  "(a missing change, or a unit change)", False),
     "dq_unknown_abilities": ("ability not in today's official list (removed in a rework, or a label)", False),
     "dq_unclassified_effects": ("no buff/nerf rule yet: add one to data/reference/stat_effects.csv", False),
 }
@@ -92,8 +94,12 @@ def cmd_check(con=None, strict: bool = False) -> int:
         if fails and rows:
             failed.append(view)
     pairs = dict(con.execute("SELECT pair, count(*) FROM stat_history GROUP BY pair").fetchall())
-    print(f"\ncontinuity: {pairs.get('consecutive', 0)} pairs in consecutive patches checked, "
-          f"{pairs.get('gap', 0)} across gaps not checkable, {pairs.get('first seen', 0)} first sightings")
+    comparable, chained = con.execute("""
+        SELECT count(*), count(*) FILTER (WHERE old_value = prev_new_value) FROM stat_history
+        WHERE pair = 'gap' AND old_value IS NOT NULL AND prev_new_value IS NOT NULL""").fetchone()
+    print(f"\ncontinuity: {pairs.get('consecutive', 0)} pairs in consecutive patches; "
+          f"across gaps, {chained} of {comparable} comparable pairs start where the stat was last left; "
+          f"{pairs.get('first seen', 0)} first sightings")
     return 1 if strict and failed else 0
 
 

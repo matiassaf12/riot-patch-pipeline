@@ -155,3 +155,12 @@ def test_check_strict_fails_only_on_failing_checks(con, capsys):
                   [change(0, direction="reduced", old=12.0, new=16.0)], [])
     assert cmd_check(con, strict=True) == 1                       # a direction mismatch fails CI
     assert cmd_check(con, strict=False) == 0                      # without --strict it only reports
+
+
+def test_across_gaps_mismatch_is_reported_not_failed(con):
+    from pipeline.__main__ import cmd_check
+    db.load_patch(con, "valorant", "4-04", "04.04", [change(0, patch="4-04", old=12.0, new=10.0, direction="reduced")], [])
+    db.load_patch(con, "valorant", "10-08", "10.08", [change(0, patch="10-08", old=12.0, new=10.0, direction="reduced")], [])
+    assert con.execute("SELECT last_left_at, now_says_it_was FROM dq_continuity_across_gaps").fetchall() \
+           == [(10.0, 12.0)]
+    assert cmd_check(con, strict=True) == 0                       # informational: never fails CI

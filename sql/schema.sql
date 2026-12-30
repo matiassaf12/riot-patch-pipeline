@@ -236,3 +236,15 @@ SELECT game, attribute, count(*) AS n_rows, any_value(raw_text) AS example_text
 FROM stat_effects_applied
 WHERE effect IS NULL AND went IS NOT NULL
 GROUP BY ALL;
+
+-- The same question across gaps: when a stat changes again after patches in between, does
+-- it start from the value it was last left at? A mismatch here isn't necessarily an error
+-- (a patch in between may have changed it, or Riot changed units), so it's a report to look
+-- at, not a failing check. Across the full history most pairs do chain.
+CREATE OR REPLACE VIEW dq_continuity_across_gaps AS
+SELECT game, prev_patch_order AS last_seen_in, patch_order AS changed_again_in, entity, sub_entity, attribute,
+       prev_new_value AS last_left_at, prev_unit AS last_unit, old_value AS now_says_it_was, unit, raw_text
+FROM stat_history
+WHERE pair = 'gap'
+  AND old_value IS NOT NULL AND prev_new_value IS NOT NULL
+  AND old_value <> prev_new_value;

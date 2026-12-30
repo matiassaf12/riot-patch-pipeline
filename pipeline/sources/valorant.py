@@ -191,6 +191,19 @@ def own_text(li: Tag) -> str:
             parts.append(str(child).strip())
     return " ".join(p for p in parts if p)
 
+def list_label(lst: Tag):
+    """A short, fully bold paragraph right before a list labels that list. Patch 3.0 writes
+    abilities this way: <h3>SAGE</h3> <p><strong>Slow Orb (Q)</strong></p> <ul><li>Cost ...</li></ul>.
+    Prose paragraphs, partly bold ones and long ones are not labels."""
+    prev = lst.find_previous_sibling()
+    if prev is None or prev.name != "p":
+        return None
+    text = prev.get_text(" ", strip=True)
+    bold = " ".join(b.get_text(" ", strip=True) for b in prev.find_all(["strong", "b"]))
+    if text and bold == text and len(text.split()) <= 6 and not text.endswith("."):
+        return text
+    return None
+
 # The patch notes live in these blocks. Everything else on the page (menus,
 # the "related articles" carousel at the bottom) is site chrome, not data.
 ARTICLE_BODY = '[data-testid="rich-text-html"]'
@@ -216,7 +229,9 @@ def extract(version: str) -> list[dict]:
             "line_no": line_no,            # position on the page: with patch, identifies the line
             "section": h2.get_text(" ", strip=True) if h2 else None,
             "category": h3.get_text(" ", strip=True) if h3 else None,
-            "path": [own_text(p) for p in reversed(li.find_parents("li"))],
+            # the bullets above this one, led by the bold label of its outermost list if it has one
+            "path": [l for l in [list_label(li.find_parents(["ul", "ol"])[-1])] if l]
+                    + [own_text(p) for p in reversed(li.find_parents("li"))],
             "line": own_text(li),
             "has_children": li.find(["ul", "ol"]) is not None,
             # Recent patches open with a TL;DR list before the first section heading.
@@ -303,7 +318,8 @@ def is_name_like(text: str) -> bool:
     ("Following up from our updates to Duelist in 8.11, ...") and change lines that have
     sub-bullets ("Time to get a kill: 12s >>> 10s") are not names."""
     return (len(text.split()) <= 12 and not re.search(r">>|→", text)
-            and not STATEMENT_START.match(text))
+            and not STATEMENT_START.match(text)
+            and not text.rstrip().endswith((".", "!", "?")))    # "Iso goes live!" is a sentence, not a name
 
 def clean_path(path: list[str]) -> list[str]:
     """Keep only name-like items of the path, without list lead-ins or "This applies to ..."
@@ -368,6 +384,10 @@ def parse_applies_to(text: str):
         return None
     return parse_target_items(m["list"]) or None
 
+# One spelling per unit, so "12s" and "12 seconds" compare as the same thing.
+UNIT_ALIASES = {"sec": "s", "secs": "s", "second": "s", "seconds": "s",
+                "meter": "m", "meters": "m", "metre": "m", "metres": "m", "credit": "credits"}
+
 def row(line: dict, change_type: str, attribute=None, old=None, new=None, amount=None,
         unit=None, direction=None, old_text=None, new_text=None, platform=None) -> dict:
     """One output row in the common shape. Every rule builds rows through this.
@@ -390,7 +410,8 @@ def row(line: dict, change_type: str, attribute=None, old=None, new=None, amount
         "raw_path": list(line["path"]),       # used to group rows; not stored
         "has_children": line["has_children"],
         "attribute": attribute.strip() if attribute else None,
-        "old": old, "new": new, "amount": amount, "unit": unit or None,
+        "old": old, "new": new, "amount": amount,
+        "unit": UNIT_ALIASES.get(unit.lower(), unit) if unit else None,
         "old_text": old_text, "new_text": new_text,
         "direction": DIR_WORD.get(direction.lower(), direction.lower()) if direction else None,
         "change_type": change_type,
@@ -409,11 +430,16 @@ def arrow_rule(m, line):
     # "Battery drain reduced, increasing sprint time with full battery from 12s → 16s"
     attr = m["attr"]
     direction = m["dir"] or find_direction(attr)
-    if "," in attr:
-        attr = attr.rsplit(",", 1)[1]
+    # A leading "Level 3:" scopes the value to one level of the ability: keep it, or a per-level
+    # value gets compared with the ability's plain stat.
+    level = re.match(r"^\s*(level\s+\d+)\s*:\s*", attr, re.I)
+    # the numbers belong to the last clause or sentence: "Added a 25s recharge. Ammo decreased 2 → 1"
+    attr = re.split(r",|\.\s+|;\s*", attr)[-1]
     attr = re.sub(rf"^\s*(?:{DIR})\s+", "", attr, flags=re.I)
     if m["rest"]:                          # "Aftershock now deals" + "damage to non-players"
         attr = f"{attr} {m['rest'].strip()}"
+    if level and not attr.lower().startswith(level[1].lower()):
+        attr = f"{attr} ({level[1].lower()})"           # "Ammo (level 3)"
     platform = None
     if attr.strip(" :").lower() in ("pc", "console") and line["path"]:
         # Cypher > Trapwire > "Windup decreased" > "PC: 1.5s → 0.9s": the stat is in the parent

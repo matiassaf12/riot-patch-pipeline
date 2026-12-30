@@ -207,7 +207,7 @@ def test_resolve_unknown_keeps_the_name():
 def test_arrow_with_unit_word_and_leading_direction():
     r = only(parse_line(line("Reduced duration 6 >>> 4 seconds")))
     assert (r["attribute"], r["old"], r["new"], r["unit"], r["direction"]) == \
-           ("duration", 6, 4, "seconds", "reduced")
+           ("duration", 6, 4, "s", "reduced")                            # "seconds" stored as "s"
 
 
 def test_ability_prefix_finds_agent():          # 1.0 never names the agent
@@ -478,3 +478,24 @@ def test_finish_splits_one_row_per_weapon():
 def test_bracketed_qualifier_after_numbers_is_kept():
     r = only(parse_line(line("Smoke duration 14s >> 6s (when casted while dead)", ["Clove", "Ruse"])))
     assert r["attribute"] == "Smoke duration (when casted while dead)"
+
+
+def test_bold_paragraph_labels_the_list_below_it(tmp_path, monkeypatch):
+    import pipeline.sources.valorant as v
+    html = ('<div data-testid="rich-text-html"><h2>AGENT UPDATES</h2><h3>SAGE</h3>'
+            '<p><strong>Slow Orb (Q)</strong></p><ul><li>Cost increased 100 >>> 200</li></ul>'
+            '<p>Some prose about <strong>Barrier Orb</strong> that is not a label.</p>'
+            '<ul><li>Health increased 800 >>> 1000</li></ul></div>')
+    (tmp_path / "9-97.html").write_text(html, encoding="utf-8")
+    monkeypatch.setattr(v, "RAW", tmp_path)
+    assert [l["path"] for l in v.extract("9-97")] == [["Slow Orb (Q)"], []]
+
+
+def test_sentence_in_the_path_is_not_a_name():
+    assert clean_path(["Iso", "Iso goes live!"]) == ["Iso"]
+    assert clean_path(["Reyna", "Reyna’s Leer is relatively weaker than we expected over time."]) == ["Reyna"]
+
+
+def test_numbers_belong_to_the_last_sentence():
+    r = only(parse_line(line("Level 3: Added a 25s recharge. Ammo decreased from 2 → 1", ["Chamber", "Headhunter"])))
+    assert (r["attribute"], r["old"], r["new"], r["direction"]) == ("Ammo (level 3)", 2, 1, "decreased")
