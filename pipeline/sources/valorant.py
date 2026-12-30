@@ -485,7 +485,7 @@ RULES = [
     (re.compile(rf"(?P<attr>.+?)(?:\s+(?P<dir>{DIR}))?(?:\s+up)?(?:\s+from)?\s+"
                 rf"(?P<old>{NUM})(?P<old_unit>{UNIT})\s*(?:>>>|>>|→)\s*"
                 rf"(?P<new>{NUM})(?P<new_unit>{UNIT})(?:\s+(?P<unit_word>seconds?|meters?|credits?)\b)?"
-                rf"(?:\s+(?P<rest>[a-z][^.;]*))?",
+                rf"(?:\s+(?P<rest>[a-z(][^.;]*))?",
                 re.I), arrow_rule),
     (re.compile(rf"(?P<attr>.+?)\s+(?P<dir>{DIR})\s+from\s+(?P<old>{NUM})(?P<old_unit>{UNIT})\s+to\s+"
                 rf"(?P<new>{NUM})(?P<new_unit>{UNIT})(?!\w)", re.I), from_to_rule),
@@ -703,7 +703,7 @@ def parse(version: str, ref: dict | None = None) -> list[dict]:
             for owner, ability in group:
                 ent = target_entity(owner, ability, r["category"], path, ref)
                 shared = None if below else (path[-1] if path else None)   # below: this row is the statement
-                out.append(finish({**r, **canonical(ent, ref), "shared_group": shared}, ref))
+                out.extend(finish({**r, **canonical(ent, ref), "shared_group": shared}, ref))
         else:                                    # e.g. Breach > Fault Line, or Chamber heading
             ent = resolve(r["category"], path, ref)
             hit = None
@@ -714,7 +714,7 @@ def parse(version: str, ref: dict | None = None) -> list[dict]:
                 ent = {"entity_type": "agent", "entity": agent, "sub_entity": ability, "sub_entity_note": None}
                 if r["attribute"] and norm(r["attribute"]).startswith(norm(ability)):
                     r["attribute"] = r["attribute"][len(ability):].strip() or r["attribute"]
-            out.append(finish({**r, **canonical(ent, ref), "shared_group": None}, ref))
+            out.extend(finish({**r, **canonical(ent, ref), "shared_group": None}, ref))
     return out
 
 
@@ -732,16 +732,46 @@ def target_entity(owner, ability, category, path, ref) -> dict:
             "sub_entity": ability, "sub_entity_note": None}
 
 
-def finish(r: dict, ref: dict) -> dict:
-    """Last clean-up of a resolved row: pull an ability out of the attribute if the
-    bullet named it there, then give the attribute its one canonical spelling."""
+def named_prefix(attr: str | None, ref: dict):
+    """"Bucky: crouch accuracy modifier" -> ([("weapon", "Bucky")], "crouch accuracy modifier").
+    "Judge/Shorty: ..." names two weapons. Only used when every name before the colon is a
+    known weapon or agent, so "Bronze: 700" or "Mode Details: ..." are left alone."""
+    m = re.match(r"^(?P<names>[\w .'/-]{2,40}?)\s*:\s*(?P<rest>.+)$", attr or "")
+    if not m:
+        return None, attr
+    found = []
+    for name in re.split(r"\s*(?:/|,|\band\b)\s*", m["names"]):
+        hit = next(((t, ref[t][norm(name)]) for t in ("weapon", "agent") if norm(name) in ref[t]), None)
+        if not hit:
+            return None, attr
+        found.append(hit)
+    return found, m["rest"]
+
+
+def finish(r: dict, ref: dict) -> list[dict]:
+    """Last clean-up of a resolved row, as a list because one row can become several:
+    - a weapon or agent named before a colon ("Judge/Shorty: crouch accuracy modifier ...")
+      gives one row per name, when the headings didn't already identify the entity;
+    - an ability named at the start of the attribute moves into sub_entity;
+    - the attribute gets its one canonical spelling."""
     attr = r["attribute"]
-    if r["entity_type"] == "agent" and not r["sub_entity"] and attr:
-        ability, rest = split_ability(r["entity"], attr, ref)
-        if ability:
-            r = {**r, "sub_entity": ability}
+    rows = [r]
+    if r["entity_type"] is None and attr:
+        named, rest = named_prefix(attr, ref)
+        if named:
+            rows = [{**r, "entity_type": t, "entity": n, "sub_entity": None, "sub_entity_note": None}
+                    for t, n in named]
             attr = rest
-    return {**r, "attribute": canonical_attribute(attr)}
+    out = []
+    for row_ in rows:
+        a = attr
+        if row_["entity_type"] == "agent" and not row_["sub_entity"] and a:
+            ability, rest = split_ability(row_["entity"], a, ref)
+            if ability:
+                row_ = {**row_, "sub_entity": ability}
+                a = rest
+        out.append({**row_, "attribute": canonical_attribute(a)})
+    return out
 
 
 # =============================================================================

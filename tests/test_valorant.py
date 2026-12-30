@@ -2,7 +2,8 @@ from pipeline.sources.valorant import (
     parse_line, heading_info, patch_order, split_marker, resolve, reference_from_api,
     ability_prefix, events, name_key, official_ability, canonical, display_name,
     canonical_attribute, split_ability, parse_applies_to, finish, slug_candidates,
-    parse_target_items, is_target_list, official_agent, target_entity, clean_path)
+    parse_target_items, is_target_list, official_agent, target_entity, clean_path,
+    named_prefix)
 
 # A tiny stand-in for the official name lists, so tests never need the internet.
 REF = reference_from_api(
@@ -15,7 +16,7 @@ REF = reference_from_api(
                        {"displayName": "Phoenix", "abilities": [{"displayName": "Hot Hands"}]}]
                     + [{"displayName": "Sage", "abilities": [{"displayName": "Healing Orb"}, {"displayName": "Slow Orb"}]},
                        {"displayName": "Viper", "abilities": [{"displayName": "Slow Orb"}]}]},
-    weapons={"data": [{"displayName": n} for n in ["Spectre", "Vandal"]]},
+    weapons={"data": [{"displayName": n} for n in ["Spectre", "Vandal", "Bucky", "Judge", "Shorty"]]},
     maps={"data": [{"displayName": n} for n in ["Pearl", "Split", "Ascent"]]},
 )
 
@@ -316,8 +317,8 @@ def test_split_ability_out_of_attribute():
 
 
 def test_finish_moves_ability_and_cleans_attribute():
-    r = finish({"entity_type": "agent", "entity": "KAY/O", "sub_entity": None,
-                "attribute": "Fragment now deals damage to non-players"}, REF)
+    [r] = finish({"entity_type": "agent", "entity": "KAY/O", "sub_entity": None,
+                  "attribute": "Fragment now deals damage to non-players"}, REF)
     assert (r["sub_entity"], r["attribute"]) == ("FRAG/MENT", "damage to non-players")
 
 
@@ -456,3 +457,24 @@ def test_platform_value_under_a_stat_bullet():
 def test_attribute_loses_trailing_amount_and_verb():
     assert canonical_attribute("Projectile speed increased 20%") == "projectile speed"
     assert canonical_attribute("Cooldown when destroyed is") == "cooldown when destroyed"
+
+
+# --- a weapon named before a colon --------------------------------------------------
+
+def test_named_prefix_weapons():
+    assert named_prefix("Judge/Shorty: crouch accuracy modifier", REF) == \
+           ([("weapon", "Judge"), ("weapon", "Shorty")], "crouch accuracy modifier")
+    assert named_prefix("Bronze: 700", REF) == (None, "Bronze: 700")           # a rank, not a weapon
+
+
+def test_finish_splits_one_row_per_weapon():
+    rows = finish({"entity_type": None, "entity": "All shotguns are now less accurate when moving",
+                   "sub_entity": None, "sub_entity_note": None,
+                   "attribute": "Judge/Shorty: crouch accuracy modifier"}, REF)
+    assert [(r["entity_type"], r["entity"], r["attribute"]) for r in rows] == [
+        ("weapon", "Judge", "crouch accuracy modifier"), ("weapon", "Shorty", "crouch accuracy modifier")]
+
+
+def test_bracketed_qualifier_after_numbers_is_kept():
+    r = only(parse_line(line("Smoke duration 14s >> 6s (when casted while dead)", ["Clove", "Ruse"])))
+    assert r["attribute"] == "Smoke duration (when casted while dead)"

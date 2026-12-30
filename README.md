@@ -19,7 +19,7 @@ uv run python -m pipeline fetch 11-08 12-00   # download patch pages (missing on
 uv run python -m pipeline load            # parse every downloaded patch into data/patches.duckdb
 uv run python -m pipeline check           # data-quality reports
 uv run python -m pipeline coverage        # how much of each patch was understood
-uv run pytest                             # 85 tests
+uv run pytest                             # 88 tests
 ```
 
 The raw pages are committed under `data/raw/`, so `load` rebuilds the whole database offline.
@@ -64,13 +64,14 @@ flowchart LR
 | Check | Blocks CI | Current result |
 |---|---|---|
 | `dq_direction_mismatch`: Riot's wording disagrees with the numbers | yes | 0 rows |
-| `dq_continuity`: a change starts from a value the previous patch didn't leave | yes | 0 rows. No stat in the loaded set changed in two consecutive patches, so there was nothing to compare yet. |
+| `dq_continuity`: a change starts from a value the previous patch didn't leave | yes | 0 rows. Across 32 patches, including all of season 12 in a row, no stat changed in two consecutive patches, so there is no pair to compare yet (see below). |
 | `dq_unknown_abilities`: an ability that isn't in today's official list | no | 2: Harbor's Cascade (removed in his rework) and Reyna's Soul Orbs |
-| `dq_unclassified_effects`: a stat with no buff/nerf rule | no | 2 recoil stats where "higher" isn't clearly better or worse |
+| `dq_unclassified_effects`: a stat with no buff/nerf rule | no | 2 horizontal-recoil stats where "higher" is neither clearly better nor worse, left unclassified on purpose |
 
-**Coverage:** across 23 patches from 1.0 (2020) to 13.05, 69% of change bullets parse into structured
-rows (709 of 1,023). The rest are kept as `qualitative` with their raw text, not dropped. Most of
-them are game modes, esports news and UI changes, where there's no stat to extract.
+**Coverage:** across 32 patches from 1.0 (2020) to 13.05, including every patch of season 12,
+67% of change bullets parse into structured rows (866 of 1,299). The rest are kept as
+`qualitative` with their raw text, not dropped. Most of them are game modes, esports news and UI
+changes, where there's no stat to extract.
 
 ## What the data shows
 
@@ -82,7 +83,11 @@ them are game modes, esports news and UI changes, where there's no stat to extra
   health in 5.12 (+1900%), so they now survive a single bullet.
   (`sql/queries/03_biggest_relative_changes.sql`)
 
-These are counts over a sample of 23 patches, not every patch, so treat them as illustrations.
+- **Riot almost never changes the same stat in back-to-back patches.** In all of season 12
+  (12.00–12.11), only one ability (Harbor's Reckoning) changed in two patches, and each time it
+  was a different stat. Most season 12 patches are bug fixes and game modes.
+
+These are counts over a sample of 32 patches, not every patch, so treat them as illustrations.
 
 ## Design decisions
 
@@ -109,7 +114,8 @@ These are counts over a sample of 23 patches, not every patch, so treat them as 
 ## Limitations and next steps
 
 - Coverage is lowest on patches that are mostly modes and esports news (11.07, 12.03).
-- The continuity check needs more consecutive patches to have anything to compare.
+- The continuity check is tested and in CI, but the loaded patches don't yet contain a stat
+  changed in two consecutive patches, so in practice it hasn't compared a real pair.
 - New patches are fetched by version number. Discovering them from the patch-notes index page
   would let CI pick up new patches on a schedule.
 - The per-game code lives in `pipeline/sources/`, so a second game (for example a Terraria
