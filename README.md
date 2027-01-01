@@ -8,7 +8,11 @@ parses each bullet into structured rows (agent, ability, stat, old value, new va
 checks the data, and loads it into DuckDB, where questions like *"which agents were nerfed most?"*
 become a single query.
 
-<!-- TODO (Matias): 2–3 sentences on why you built this, in your own words. -->
+As a computer science and linguistics student and a VALORANT player,
+I wanted to try creating queryable data out of information presented in natural human language:
+in this case, VALORANT's patch notes. Since the notes span 6 years, multiple authors, and different
+presentation styles, I saw potential to standardize the patch information and look at historical
+update patterns for the game's agents, maps, and weapons.
 
 ## Quick start
 
@@ -125,8 +129,14 @@ Counts come from parsed text, and 36% of change bullets stay qualitative, so tre
 - The per-game code lives in `pipeline/sources/`, so a second game (for example a Terraria
   adapter reading wiki changelogs) would plug into the same `core/` load and checks.
 
-<!-- TODO (Matias): a short "How I built this" note: what you did, what you learned,
-     and how you used AI tools. Reviewers value an honest account. -->
+## How I built this
+
+I worked on this over the course of about 2 weeks, with the help of Claude as a pair programmer.
+I directed the project's ideas, design, and execution, and thoroughly checked the output
+for errors and for consistency across naming and properties.
+For example, I queried agents one by one to make sure all abilities landed in the right columns, and made the needed fixes.
+My main takeaways from this project were learning to understand HTML and SQL, as well as learning how to work closely
+with AI without giving up creative control and direction.
 
 ## Sources
 
